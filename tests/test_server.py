@@ -1,4 +1,5 @@
 import asyncio
+import base64
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -31,6 +32,15 @@ def test_environment_is_used_when_flags_are_omitted(monkeypatch: pytest.MonkeyPa
     assert args.port == 9999
 
 
+def test_token_comes_only_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BLENDER_MCP_TOKEN", raising=False)
+    assert server.parse_args([]).token is None
+    monkeypatch.setenv("BLENDER_MCP_TOKEN", "  abc  ")
+    assert server.parse_args([]).token == "abc"
+    with pytest.raises(SystemExit):
+        server.parse_args(["--token", "abc"])
+
+
 def test_invalid_port_is_rejected() -> None:
     with pytest.raises(SystemExit):
         server.parse_args(["--port", "0"])
@@ -59,6 +69,9 @@ def test_tools_are_registered() -> None:
         "delete_object",
         "set_material",
         "execute_python",
+        "get_viewport_screenshot",
+        "search_polyhaven",
+        "import_polyhaven",
     }
 
 
@@ -117,3 +130,70 @@ def test_bad_arguments_never_reach_blender(
     monkeypatch.setattr(server, "_client", FailingClient())
     with pytest.raises(ToolError):
         asyncio.run(server.mcp.call_tool(tool_name, arguments))
+
+
+class RecordingClient:
+    def __init__(self, result: object) -> None:
+        self.result = result
+        self.sent: list[tuple[str, dict]] = []
+
+    def send(self, command_type: str, params: dict | None = None) -> object:
+        self.sent.append((command_type, params or {}))
+        return self.result
+
+
+def test_screenshot_returns_jpeg_image_content(monkeypatch: pytest.MonkeyPatch) -> None:
+    jpeg = b"\xff\xd8\xff\xe0fake-jpeg"
+    client = RecordingClient(
+        {"format": "jpeg", "width": 4, "height": 2, "data": base64.b64encode(jpeg).decode()}
+    )
+    monkeypatch.setattr(server, "_client", client)
+    result = asyncio.run(server.mcp.call_tool("get_viewport_screenshot", {"max_size": 512}))
+    image = result.content[0]
+    assert image.type == "image"
+    assert image.mime_type == "image/jpeg"
+    assert base64.b64decode(image.data) == jpeg
+    assert client.sent == [("get_viewport_screenshot", {"max_size": 512})]
+
+
+def test_screenshot_rejects_out_of_range_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "_client", RecordingClient({}))
+    with pytest.raises(ToolError):
+        asyncio.run(server.mcp.call_tool("get_viewport_screenshot", {"max_size": 10_000}))
+
+
+class FakePolyHaven:
+    def __init__(self, files: dict) -> None:
+        self.files = files
+        self.calls: list[tuple] = []
+
+    def download(self, asset_id: str, asset_type: str, resolution: str) -> dict:
+        self.calls.append((asset_id, asset_type, resolution))
+        return self.files
+
+
+@pytest.mark.parametrize(
+    ("asset_type", "files", "command", "params"),
+    [
+        ("hdris", {"path": "/c/sky.hdr"}, "set_world_hdri", {"path": "/c/sky.hdr", "name": "sky"}),
+        ("models", {"path": "/c/m.blend"}, "import_blend_objects", {"path": "/c/m.blend", "name": "sky"}),
+        (
+            "textures",
+            {"maps": {"base_color": "/c/d.jpg"}},
+            "create_texture_material",
+            {"name": "sky", "maps": {"base_color": "/c/d.jpg"}, "object_name": "Cube"},
+        ),
+    ],
+)
+def test_import_polyhaven_sends_the_matching_command(
+    monkeypatch: pytest.MonkeyPatch, asset_type: str, files: dict, command: str, params: dict
+) -> None:
+    client = RecordingClient({"done": True})
+    fake = FakePolyHaven(files)
+    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server, "_polyhaven", fake)
+    result = server.import_polyhaven("sky", asset_type, "2k", object_name="Cube")
+    assert fake.calls == [("sky", asset_type, "2k")]
+    assert client.sent == [(command, params)]
+    assert result["done"] is True
+    assert "Poly Haven" in result["source"]

@@ -7,14 +7,21 @@ Blender's main thread with a timer.
 
 from __future__ import annotations
 
+import base64
+import hmac
 import io
 import ipaddress
 import json
 import math
+import os
+import secrets
+import shutil
 import socket
+import tempfile
 import threading
 import traceback
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from typing import Any, Callable
 
 import bmesh
@@ -23,9 +30,10 @@ import bpy
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 9876
 COMMAND_TIMEOUT_SECONDS = 120
-# Keep these two limits equal to src/blender_mcp/protocol.py.
-MAX_MESSAGE_BYTES = 2_000_000
+# Keep these limits, token_path, and CACHE_ROOT equal to src/blender_mcp/protocol.py.
+MAX_MESSAGE_BYTES = 8_000_000
 MAX_CODE_CHARS = 100_000
+CACHE_ROOT = Path.home() / ".cache" / "blender-mcp"
 MAX_OUTPUT_CHARS = 50_000
 MAX_ERROR_CHARS = 20_000
 OBJECT_LIST_LIMIT = 200
@@ -35,6 +43,52 @@ PRIMITIVES = ("CUBE", "SPHERE", "CYLINDER", "CONE", "PLANE")
 
 _server: BlenderMCPServer | None = None
 _server_lock = threading.Lock()
+# Off at every Blender start. Only the user can turn it on, in the MCP panel.
+_python_allowed = False
+
+
+def token_path(port: int) -> Path:
+    return Path.home() / ".blender-mcp" / f"token-{port}"
+
+
+def python_allowed() -> bool:
+    return _python_allowed
+
+
+def set_python_allowed(allowed: bool) -> None:
+    global _python_allowed
+    _python_allowed = bool(allowed)
+
+
+def server_token() -> str:
+    if _server is None or not _server.running:
+        return ""
+    return _server.token
+
+
+def token_matches(supplied: Any, expected: str) -> bool:
+    if not expected or not isinstance(supplied, str):
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _write_token(path: Path, token: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    handle = os.open(path, flags, 0o600)
+    with os.fdopen(handle, "w", encoding="utf-8") as file:
+        file.write(token)
+    # O_CREAT keeps the mode of a file that already existed.
+    os.chmod(path, 0o600)
+
+
+def _remove_token(path: Path, token: str) -> None:
+    # Another Blender may have taken the port since; leave its token alone.
+    try:
+        if path.read_text(encoding="utf-8").strip() == token:
+            path.unlink()
+    except OSError:
+        pass
 
 
 def is_loopback(host: str) -> bool:
@@ -149,6 +203,8 @@ class BlenderMCPServer:
         self.running = False
         self.bound_host = self.host
         self.bound_port = port
+        self.token = ""
+        self._token_file: Path | None = None
         self._socket: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._clients: set[socket.socket] = set()
@@ -176,6 +232,15 @@ class BlenderMCPServer:
         bound = sock.getsockname()
         self.bound_host = bound[0]
         self.bound_port = bound[1]
+        token = secrets.token_urlsafe(32)
+        token_file = token_path(self.bound_port)
+        try:
+            _write_token(token_file, token)
+        except OSError as exc:
+            sock.close()
+            raise OSError(f"Could not write the token file {token_file}: {exc}") from exc
+        self.token = token
+        self._token_file = token_file
         self._socket = sock
         self.running = True
         self._thread = threading.Thread(target=self._serve, name="blender-mcp", daemon=True)
@@ -185,6 +250,9 @@ class BlenderMCPServer:
         self.running = False
         server_socket = self._socket
         self._socket = None
+        if self._token_file is not None:
+            _remove_token(self._token_file, self.token)
+            self._token_file = None
         if server_socket is not None:
             try:
                 server_socket.close()
@@ -274,6 +342,16 @@ class BlenderMCPServer:
             # the same request (its body) can be read as a command.
             self._send(client, _error(str(exc)))
             return False
+        if not token_matches(command.get("token"), self.token):
+            self._send(
+                client,
+                _error(
+                    "unauthorized: the token is missing or wrong. Blender writes a "
+                    f"new token to {self._token_file} each time its server starts."
+                ),
+            )
+            return False
+        command.pop("token", None)
         response = self._run_on_main(lambda command=command: dispatch(command))
         return self._send(client, response)
 
@@ -594,7 +672,11 @@ def _remove_object(obj: bpy.types.Object) -> None:
 
 
 def ping(_params: dict[str, Any]) -> dict[str, Any]:
-    return {"ok": True, "blender_version": bpy.app.version_string}
+    return {
+        "ok": True,
+        "blender_version": bpy.app.version_string,
+        "python_allowed": _python_allowed,
+    }
 
 
 def get_scene_info(_params: dict[str, Any]) -> dict[str, Any]:
@@ -684,15 +766,43 @@ def delete_object(params: dict[str, Any]) -> dict[str, Any]:
     return {"deleted": name}
 
 
-def set_material(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(_require_name(params.get("name")))
-    color = _color(params.get("color"))
+def _check_material_slot(obj: bpy.types.Object) -> None:
     data = obj.data
     if data is None or not hasattr(data, "materials"):
         raise ValueError(f"{obj.name} cannot have a material")
+
+
+def _assign_material(obj: bpy.types.Object, material: bpy.types.Material) -> None:
+    """Make material the object's only material, without touching other users of its mesh."""
+
+    _check_material_slot(obj)
+    data = obj.data
     if getattr(data, "users", 1) > 1:
         data = data.copy()
         obj.data = data
+    data.materials.clear()
+    data.materials.append(material)
+
+
+def _node_tree(owner: Any) -> bpy.types.NodeTree:
+    if owner.node_tree is None:
+        owner.use_nodes = True
+    if owner.node_tree is None:
+        raise RuntimeError(f"{owner.name} has no node tree")
+    return owner.node_tree
+
+
+def _find_node(tree: bpy.types.NodeTree, node_type: str, new_type: str) -> bpy.types.Node:
+    node = next((item for item in tree.nodes if item.type == node_type), None)
+    if node is None:
+        node = tree.nodes.new(new_type)
+    return node
+
+
+def set_material(params: dict[str, Any]) -> dict[str, Any]:
+    obj = _object(_require_name(params.get("name")))
+    color = _color(params.get("color"))
+    _check_material_slot(obj)
 
     material_name = f"{obj.name}_mcp"
     material = bpy.data.materials.get(material_name)
@@ -713,13 +823,227 @@ def set_material(params: dict[str, Any]) -> dict[str, Any]:
     else:
         material.diffuse_color = color
 
-    data.materials.clear()
-    data.materials.append(material)
+    _assign_material(obj, material)
     _refresh()
     return {"name": obj.name, "material": material.name, "color": list(color)}
 
 
+def _cache_file(value: Any, suffixes: set[str]) -> Path:
+    """Resolve a path the client sent, refusing anything outside CACHE_ROOT."""
+
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("path must be a non-empty string")
+    root = CACHE_ROOT.resolve()
+    path = Path(value).expanduser().resolve()
+    if not path.is_relative_to(root):
+        raise PermissionError(f"only files under {root} can be imported")
+    if path.suffix.lower() not in suffixes:
+        raise ValueError(f"expected a {', '.join(sorted(suffixes))} file, got {path.name}")
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"file not found: {path}. The MCP server and Blender must run on the same computer."
+        )
+    return path
+
+
+def set_world_hdri(params: dict[str, Any]) -> dict[str, Any]:
+    path = _cache_file(params.get("path"), {".hdr", ".exr"})
+    name = _require_name(params.get("name"))
+    strength = _number(params.get("strength", 1.0), "strength")
+    if not 0 <= strength <= 100:
+        raise ValueError("strength must be between 0 and 100")
+
+    image = bpy.data.images.load(str(path), check_existing=True)
+    world = bpy.data.worlds.new(f"{name}_mcp")
+    tree = _node_tree(world)
+    tree.nodes.clear()
+    environment = tree.nodes.new("ShaderNodeTexEnvironment")
+    environment.image = image
+    environment.location = (-300, 0)
+    background = tree.nodes.new("ShaderNodeBackground")
+    background.inputs["Strength"].default_value = strength
+    output = tree.nodes.new("ShaderNodeOutputWorld")
+    output.location = (200, 0)
+    tree.links.new(environment.outputs["Color"], background.inputs["Color"])
+    tree.links.new(background.outputs["Background"], output.inputs["Surface"])
+
+    scene = _scene()
+    previous = scene.world
+    if previous is not None and previous.users <= 1:
+        # Saving the file would drop a world nothing uses. Keep the user's.
+        previous.use_fake_user = True
+    scene.world = world
+    _refresh()
+    return {
+        "world": world.name,
+        "image": image.name,
+        "previous_world": previous.name if previous is not None else None,
+    }
+
+
+def import_blend_objects(params: dict[str, Any]) -> dict[str, Any]:
+    """Append a .blend file's collections, or its objects when it has none.
+
+    Collections carry what the file's scene shows. Appending every object
+    would also bring stray objects that are in no collection.
+    """
+
+    path = _cache_file(params.get("path"), {".blend"})
+    name = _require_name(params.get("name"))
+    with bpy.data.libraries.load(str(path), link=False) as (data_from, data_to):
+        data_to.collections = list(data_from.collections)
+    appended = [item for item in data_to.collections if item is not None]
+    nested = {child.name for item in appended for child in item.children_recursive}
+    roots = [item for item in appended if item.name not in nested]
+    if not any(item.all_objects for item in roots):
+        for item in appended:
+            bpy.data.collections.remove(item)
+        with bpy.data.libraries.load(str(path), link=False) as (data_from, data_to):
+            data_to.objects = list(data_from.objects)
+        loose = bpy.data.collections.new(name)
+        for obj in data_to.objects:
+            if obj is not None:
+                loose.objects.link(obj)
+        roots = [loose]
+
+    scene_collection = _scene().collection
+    for item in roots:
+        scene_collection.children.link(item)
+    kept: list[bpy.types.Object] = []
+    for item in roots:
+        for obj in list(item.all_objects):
+            if obj.type in {"CAMERA", "LIGHT"}:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            elif obj not in kept:
+                kept.append(obj)
+    if not kept:
+        for item in roots:
+            bpy.data.collections.remove(item)
+        raise ValueError(f"{path.name} has no objects to import")
+    _refresh()
+    return {
+        "collections": [item.name for item in roots],
+        "objects": [obj.name for obj in kept[:OBJECT_LIST_LIMIT]],
+        "object_count": len(kept),
+    }
+
+
+TEXTURE_ROLES = ("base_color", "roughness", "metallic", "normal")
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".exr", ".tif", ".tiff"}
+
+
+def create_texture_material(params: dict[str, Any]) -> dict[str, Any]:
+    name = _require_name(params.get("name"))
+    maps = params.get("maps")
+    if not isinstance(maps, dict) or "base_color" not in maps:
+        raise ValueError("maps must be an object with at least base_color")
+    unknown = set(maps) - set(TEXTURE_ROLES)
+    if unknown:
+        raise ValueError(f"unknown texture maps: {', '.join(sorted(unknown))}")
+    paths = {role: _cache_file(maps[role], IMAGE_SUFFIXES) for role in TEXTURE_ROLES if role in maps}
+    obj = None
+    if params.get("object_name") is not None:
+        obj = _object(_require_name(params.get("object_name")))
+        _check_material_slot(obj)
+
+    material = bpy.data.materials.new(f"{name}_mcp")
+    tree = _node_tree(material)
+    principled = _find_node(tree, "BSDF_PRINCIPLED", "ShaderNodeBsdfPrincipled")
+    output = _find_node(tree, "OUTPUT_MATERIAL", "ShaderNodeOutputMaterial")
+    if not output.inputs["Surface"].is_linked:
+        tree.links.new(principled.outputs["BSDF"], output.inputs["Surface"])
+    targets = {"base_color": "Base Color", "roughness": "Roughness", "metallic": "Metallic"}
+    for row, (role, path) in enumerate(paths.items()):
+        image = bpy.data.images.load(str(path), check_existing=True)
+        if role != "base_color":
+            image.colorspace_settings.name = "Non-Color"
+        texture = tree.nodes.new("ShaderNodeTexImage")
+        texture.image = image
+        texture.location = (-700, 300 - row * 300)
+        if role == "normal":
+            normal_map = tree.nodes.new("ShaderNodeNormalMap")
+            normal_map.location = (-300, 300 - row * 300)
+            tree.links.new(texture.outputs["Color"], normal_map.inputs["Color"])
+            tree.links.new(normal_map.outputs["Normal"], principled.inputs["Normal"])
+        else:
+            tree.links.new(texture.outputs["Color"], principled.inputs[targets[role]])
+
+    if obj is not None:
+        _assign_material(obj, material)
+    _refresh()
+    return {
+        "material": material.name,
+        "maps": list(paths),
+        "object": obj.name if obj is not None else None,
+    }
+
+
+def _find_view3d() -> tuple[Any, Any, Any]:
+    best = None
+    window_manager = bpy.context.window_manager
+    for window in window_manager.windows if window_manager is not None else []:
+        screen = window.screen
+        if screen is None:
+            continue
+        for area in screen.areas:
+            if area.type != "VIEW_3D":
+                continue
+            region = next((item for item in area.regions if item.type == "WINDOW"), None)
+            if region is None:
+                continue
+            size = area.width * area.height
+            if best is None or size > best[0]:
+                best = (size, window, area, region)
+    if best is None:
+        raise RuntimeError("no 3D Viewport is open in Blender")
+    return best[1], best[2], best[3]
+
+
+def get_viewport_screenshot(params: dict[str, Any]) -> dict[str, Any]:
+    max_size = params.get("max_size", 1024)
+    if isinstance(max_size, bool) or not isinstance(max_size, int) or not 64 <= max_size <= 2048:
+        raise ValueError("max_size must be a whole number from 64 to 2048")
+    if bpy.app.background:
+        raise RuntimeError(
+            "a screenshot needs Blender's window, and Blender is running in background mode"
+        )
+    window, area, region = _find_view3d()
+    folder = tempfile.mkdtemp(prefix="blender-mcp-")
+    image = None
+    try:
+        png_path = os.path.join(folder, "viewport.png")
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            bpy.ops.screen.screenshot_area(filepath=png_path)
+        image = bpy.data.images.load(png_path)
+        width, height = image.size
+        if width == 0 or height == 0:
+            raise RuntimeError("the screenshot was empty")
+        scale = min(1.0, max_size / max(width, height))
+        if scale < 1.0:
+            image.scale(max(1, round(width * scale)), max(1, round(height * scale)))
+        image.file_format = "JPEG"
+        jpg_path = os.path.join(folder, "viewport.jpg")
+        image.save(filepath=jpg_path, quality=85)
+        data = Path(jpg_path).read_bytes()
+        width, height = image.size
+    finally:
+        if image is not None:
+            bpy.data.images.remove(image)
+        shutil.rmtree(folder, ignore_errors=True)
+    return {
+        "format": "jpeg",
+        "width": width,
+        "height": height,
+        "data": base64.b64encode(data).decode("ascii"),
+    }
+
+
 def execute_python(params: dict[str, Any]) -> dict[str, Any]:
+    if not _python_allowed:
+        raise PermissionError(
+            "Python is off. Ask the user to tick Allow Python in Blender's MCP "
+            "panel (3D Viewport sidebar, N key), or use the structured tools."
+        )
     code = params.get("code")
     if not isinstance(code, str) or not code.strip():
         raise ValueError("code must be a non-empty string")
@@ -793,4 +1117,8 @@ HANDLERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "delete_object": delete_object,
     "set_material": set_material,
     "execute_python": execute_python,
+    "get_viewport_screenshot": get_viewport_screenshot,
+    "set_world_hdri": set_world_hdri,
+    "import_blend_objects": import_blend_objects,
+    "create_texture_material": create_texture_material,
 }

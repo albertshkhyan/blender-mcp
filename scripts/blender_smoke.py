@@ -5,18 +5,28 @@ blender --background --factory-startup --python-exit-code 1 --python scripts/ble
 
 from __future__ import annotations
 
+import json
+import os
 import socket
+import stat
 import sys
+import tempfile
 import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "addon"))
 
+# The token file lives under the home folder. Keep the real one untouched.
+SCRATCH = Path(tempfile.mkdtemp(prefix="blender-mcp-smoke-"))
+os.environ["HOME"] = str(SCRATCH / "home")
+
 import bpy  # noqa: E402
 
 import blender_mcp  # noqa: E402
 import blender_mcp.bridge as bridge  # noqa: E402
+
+bridge.CACHE_ROOT = SCRATCH / "cache"
 
 
 FAILURES: list[str] = []
@@ -73,7 +83,7 @@ def test_register_and_socket() -> None:
         item.identifier
         for item in bpy.types.UILayout.bl_rna.functions["label"].parameters["icon"].enum_items
     }
-    assert {"PLAY", "CANCEL", "ERROR"} <= icons
+    assert {"PLAY", "CANCEL", "ERROR", "LOCKED", "UNLOCKED", "COPYDOWN"} <= icons
     address = bridge.start_server("127.0.0.1", 0, allow_remote=False)
     try:
         assert bridge.server_is_running()
@@ -84,6 +94,224 @@ def test_register_and_socket() -> None:
     finally:
         blender_mcp.unregister()
     assert not bridge.server_is_running()
+
+
+def _exchange(port: int, payload: bytes) -> list[bytes]:
+    """Send payload, then read until Blender closes the connection."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(payload)
+        received = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            received += chunk
+    return received.splitlines()
+
+
+def test_token_is_required() -> None:
+    address = bridge.start_server("127.0.0.1", 0, allow_remote=False)
+    port = int(address.rsplit(":", 1)[1])
+    token_file = bridge.token_path(port)
+    try:
+        assert token_file.is_relative_to(SCRATCH)
+        token = token_file.read_text(encoding="utf-8")
+        assert token == bridge.server_token()
+        assert len(token) >= 32
+        assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+        assert stat.S_IMODE(token_file.parent.stat().st_mode) == 0o700
+        for command in (
+            {"type": "ping", "params": {}},
+            {"type": "ping", "params": {}, "token": "wrong"},
+            {"type": "ping", "params": {}, "token": 7},
+        ):
+            lines = _exchange(port, (json.dumps(command) + "\n").encode())
+            assert len(lines) == 1, lines
+            assert b"unauthorized" in lines[0], lines
+        assert bridge.token_matches(token, token)
+        assert not bridge.token_matches(token[:-1], token)
+        assert not bridge.token_matches(None, token)
+        assert not bridge.token_matches("", "")
+    finally:
+        bridge.stop_server()
+    assert not token_file.exists()
+    assert bridge.server_token() == ""
+
+
+def test_python_is_off_by_default() -> None:
+    blender_mcp.register()
+    try:
+        assert not bridge.python_allowed()
+        status = bridge.dispatch({"type": "ping", "params": {}})
+        assert status["result"]["python_allowed"] is False
+        refused = bridge.dispatch(
+            {"type": "execute_python", "params": {"code": "result = 1"}}
+        )
+        assert refused["status"] == "error"
+        assert "Allow Python" in refused["message"]
+        bridge.set_python_allowed(True)
+        ran = bridge.dispatch({"type": "execute_python", "params": {"code": "result = 1"}})
+        assert ran["status"] == "success", ran
+        assert bridge.dispatch({"type": "ping", "params": {}})["result"]["python_allowed"] is True
+    finally:
+        blender_mcp.unregister()
+    assert not bridge.python_allowed()
+
+
+def test_screenshot_needs_a_window() -> None:
+    shot = bridge.dispatch({"type": "get_viewport_screenshot", "params": {}})
+    assert shot["status"] == "error"
+    assert "background mode" in shot["message"]
+    bad = bridge.dispatch({"type": "get_viewport_screenshot", "params": {"max_size": 9999}})
+    assert bad["status"] == "error"
+    assert "max_size" in bad["message"]
+
+
+def _save_image(path: Path, name: str, file_format: str, float_buffer: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = bpy.data.images.new(name, 8, 4, float_buffer=float_buffer)
+    image.pixels = [0.5] * (8 * 4 * 4)
+    image.filepath_raw = str(path)
+    image.file_format = file_format
+    image.save()
+    bpy.data.images.remove(image)
+
+
+def test_asset_imports() -> None:
+    cache = bridge.CACHE_ROOT / "polyhaven"
+    scene = bpy.context.scene
+    original_world = scene.world
+    before = {
+        "objects": set(bpy.data.objects.keys()),
+        "collections": set(bpy.data.collections.keys()),
+        "materials": set(bpy.data.materials.keys()),
+        "worlds": set(bpy.data.worlds.keys()),
+        "images": set(bpy.data.images.keys()),
+        "meshes": set(bpy.data.meshes.keys()),
+    }
+    try:
+        # HDRI
+        hdr = cache / "hdris" / "smoke_sky" / "1k" / "smoke_sky_1k.hdr"
+        _save_image(hdr, "SmokeSky", "HDR", float_buffer=True)
+        world = bridge.dispatch(
+            {"type": "set_world_hdri", "params": {"path": str(hdr), "name": "smoke_sky"}}
+        )
+        assert world["status"] == "success", world
+        assert scene.world.name == world["result"]["world"] == "smoke_sky_mcp"
+        assert world["result"]["previous_world"] == original_world.name
+        assert original_world.use_fake_user
+        environment = next(
+            node for node in scene.world.node_tree.nodes if node.type == "TEX_ENVIRONMENT"
+        )
+        assert Path(bpy.path.abspath(environment.image.filepath)).resolve() == hdr.resolve()
+        output = next(node for node in scene.world.node_tree.nodes if node.type == "OUTPUT_WORLD")
+        assert output.inputs["Surface"].is_linked
+
+        # Model: a .blend with a textured mesh and a camera, like a Poly Haven model.
+        model_dir = cache / "models" / "smoke_model" / "1k"
+        texture = model_dir / "textures" / "smoke_model_diff_1k.png"
+        _save_image(texture, "SmokeModelDiff", "PNG")
+        mesh = bpy.data.meshes.new("SmokeModelMesh")
+        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+        material = bpy.data.materials.new("SmokeModelMaterial")
+        tree = bridge._node_tree(material)
+        image_node = tree.nodes.new("ShaderNodeTexImage")
+        image_node.image = bpy.data.images.load(str(texture))
+        mesh.materials.append(material)
+        part = bpy.data.objects.new("SmokeModelPart", mesh)
+        camera = bpy.data.objects.new("SmokeModelCamera", bpy.data.cameras.new("SmokeCam"))
+        # Poly Haven files can hold stray objects that are in no collection.
+        orphan = bpy.data.objects.new("SmokeModelOrphan", mesh)
+        source = bpy.data.collections.new("smoke_model")
+        source.objects.link(part)
+        source.objects.link(camera)
+        blend = model_dir / "smoke_model_1k.blend"
+        bpy.data.libraries.write(str(blend), {source, orphan}, path_remap="RELATIVE")
+        loose_part = bpy.data.objects.new("SmokeLoosePart", mesh)
+        loose_blend = model_dir / "smoke_loose_1k.blend"
+        bpy.data.libraries.write(str(loose_blend), {loose_part}, path_remap="RELATIVE")
+        source_image = image_node.image
+        for item in (part, camera, orphan, loose_part):
+            bpy.data.objects.remove(item)
+        bpy.data.collections.remove(source)
+        bpy.data.meshes.remove(mesh)
+        bpy.data.materials.remove(material)
+        bpy.data.images.remove(source_image)
+        imported = bridge.dispatch(
+            {"type": "import_blend_objects", "params": {"path": str(blend), "name": "smoke_model"}}
+        )
+        assert imported["status"] == "success", imported
+        assert imported["result"]["objects"] == ["SmokeModelPart"]
+        assert imported["result"]["collections"] == ["smoke_model"]
+        assert "smoke_model" in scene.collection.children
+        assert "SmokeModelCamera" not in bpy.data.objects
+        assert "SmokeModelOrphan" not in bpy.data.objects
+        loose = bridge.dispatch(
+            {"type": "import_blend_objects", "params": {"path": str(loose_blend), "name": "smoke_loose"}}
+        )
+        assert loose["status"] == "success", loose
+        assert loose["result"] == {
+            "collections": ["smoke_loose"],
+            "objects": ["SmokeLoosePart"],
+            "object_count": 1,
+        }
+        appended = bpy.data.objects["SmokeModelPart"].material_slots[0].material
+        appended_image = next(
+            node.image for node in appended.node_tree.nodes if node.type == "TEX_IMAGE"
+        )
+        assert Path(bpy.path.abspath(appended_image.filepath)).resolve() == texture.resolve()
+
+        # Texture material on an object.
+        maps = {}
+        for role, stem in (("base_color", "diff"), ("roughness", "rough"), ("normal", "nor_gl")):
+            path = cache / "textures" / "smoke_rock" / "1k" / f"smoke_rock_{stem}_1k.png"
+            _save_image(path, f"SmokeRock{stem}", "PNG")
+            maps[role] = str(path)
+        target = bridge.dispatch(
+            {"type": "create_object", "params": {"primitive": "PLANE", "name": "SmokeRockPlane"}}
+        )
+        assert target["status"] == "success", target
+        made = bridge.dispatch(
+            {
+                "type": "create_texture_material",
+                "params": {"name": "smoke_rock", "maps": maps, "object_name": "SmokeRockPlane"},
+            }
+        )
+        assert made["status"] == "success", made
+        rock = bpy.data.materials[made["result"]["material"]]
+        assert bpy.data.objects["SmokeRockPlane"].data.materials[0] == rock
+        principled = next(node for node in rock.node_tree.nodes if node.type == "BSDF_PRINCIPLED")
+        for socket_name in ("Base Color", "Roughness", "Normal"):
+            assert principled.inputs[socket_name].is_linked, socket_name
+        colorspaces = {
+            node.image.name: node.image.colorspace_settings.name
+            for node in rock.node_tree.nodes
+            if node.type == "TEX_IMAGE"
+        }
+        assert colorspaces["smoke_rock_rough_1k.png"] == "Non-Color"
+        assert colorspaces["smoke_rock_diff_1k.png"] != "Non-Color"
+
+        # Refusals.
+        outside = SCRATCH / "outside.hdr"
+        _save_image(outside, "SmokeOutside", "HDR", float_buffer=True)
+        for command, params in (
+            ("set_world_hdri", {"path": str(outside), "name": "x"}),
+            ("set_world_hdri", {"path": str(cache / ".." / ".." / "outside.hdr"), "name": "x"}),
+            ("import_blend_objects", {"path": str(hdr), "name": "x"}),
+            ("create_texture_material", {"name": "x", "maps": {"base_color": maps["base_color"], "bump": "x"}}),
+            ("set_world_hdri", {"path": str(cache / "missing.hdr"), "name": "x"}),
+        ):
+            refused = bridge.dispatch({"type": command, "params": params})
+            assert refused["status"] == "error", (command, params, refused)
+    finally:
+        scene.world = original_world
+        original_world.use_fake_user = False
+        for name in set(bpy.data.objects.keys()) - before["objects"]:
+            bpy.data.objects.remove(bpy.data.objects[name])
+        for kind in ("collections", "materials", "worlds", "images", "meshes"):
+            data = getattr(bpy.data, kind)
+            for name in set(data.keys()) - before[kind]:
+                data.remove(data[name])
 
 
 def test_http_request_is_dropped() -> None:
@@ -134,6 +362,7 @@ def test_other_scenes_are_hidden() -> None:
 def test_commands() -> None:
     original = {obj.name for obj in bpy.data.objects}
     created: list[str] = []
+    bridge.set_python_allowed(True)
     try:
         status = bridge.dispatch({"type": "ping", "params": {}})
         assert status["status"] == "success"
@@ -240,6 +469,7 @@ def test_commands() -> None:
         assert gone["status"] == "error"
         assert "SmokeCUBE_mcp" not in bpy.data.materials
     finally:
+        bridge.set_python_allowed(False)
         for name in created:
             obj = bpy.data.objects.get(name)
             if obj is not None:
@@ -253,8 +483,12 @@ def main() -> None:
     check("framing", test_framing)
     check("bind_policy", test_bind_policy)
     check("register_and_socket", test_register_and_socket)
+    check("token_is_required", test_token_is_required)
     check("http_request_is_dropped", test_http_request_is_dropped)
+    check("python_is_off_by_default", test_python_is_off_by_default)
+    check("screenshot_needs_a_window", test_screenshot_needs_a_window)
     check("other_scenes_are_hidden", test_other_scenes_are_hidden)
+    check("asset_imports", test_asset_imports)
     check("commands", test_commands)
     if FAILURES:
         raise RuntimeError(f"smoke test failed: {', '.join(FAILURES)}")

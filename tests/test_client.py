@@ -4,10 +4,27 @@ import json
 import socket
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from blender_mcp.client import BlenderClient, BlenderCommandError, BlenderConnectionError
+from blender_mcp.protocol import token_path
+
+TOKEN = "test-token"
+
+
+@pytest.fixture(autouse=True)
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # token_path() is under the home folder; keep tests away from the real one.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    return tmp_path
+
+
+def _write_token(port: int, token: str) -> None:
+    path = token_path(port)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(token + "\n", encoding="utf-8")
 
 
 class FakeBlender:
@@ -20,6 +37,7 @@ class FakeBlender:
         self._ready = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._handlers: list[threading.Thread] = []
+        self.received: list[dict] = []
         self.port = 0
 
     def __enter__(self) -> FakeBlender:
@@ -78,7 +96,7 @@ class FakeBlender:
                     del pending[: index + 1]
                     if not raw.strip():
                         continue
-                    json.loads(raw)
+                    self.received.append(json.loads(raw))
                     if not self._responses:
                         response = {"status": "error", "message": "no scripted response"}
                     else:
@@ -105,7 +123,7 @@ def test_send_returns_result_and_keeps_the_connection() -> None:
         {"status": "success", "result": {"scene": "Scene"}},
     ]
     with FakeBlender(script) as fake:
-        client = BlenderClient("127.0.0.1", fake.port)
+        client = BlenderClient("127.0.0.1", fake.port, token=TOKEN)
         assert client.send("ping") == {"ok": True}
         assert client.send("get_scene_info") == {"scene": "Scene"}
         client.close()
@@ -117,7 +135,7 @@ def test_command_error_keeps_the_socket_usable() -> None:
         {"status": "success", "result": {"ok": True}},
     ]
     with FakeBlender(script) as fake:
-        client = BlenderClient("127.0.0.1", fake.port)
+        client = BlenderClient("127.0.0.1", fake.port, token=TOKEN)
         with pytest.raises(BlenderCommandError, match="object not found: Missing"):
             client.send("get_object_info", {"name": "Missing"})
         assert client.send("ping") == {"ok": True}
@@ -130,7 +148,7 @@ def test_reconnects_when_blender_closes_the_socket() -> None:
         {"status": "success", "result": {"n": 2}},
     ]
     with FakeBlender(script, close_after_each=True) as fake:
-        client = BlenderClient("127.0.0.1", fake.port)
+        client = BlenderClient("127.0.0.1", fake.port, token=TOKEN)
         assert client.send("ping") == {"n": 1}
         _wait_until_closed(client)
         assert client.send("ping") == {"n": 2}
@@ -159,7 +177,7 @@ def test_unreadable_response_drops_the_connection() -> None:
 
     thread = threading.Thread(target=serve_array)
     thread.start()
-    client = BlenderClient("127.0.0.1", port)
+    client = BlenderClient("127.0.0.1", port, token=TOKEN)
     with pytest.raises(BlenderConnectionError, match="unreadable response"):
         client.send("ping")
     thread.join(timeout=2)
@@ -174,3 +192,45 @@ def test_connection_refused_names_the_address() -> None:
     client = BlenderClient("127.0.0.1", port)
     with pytest.raises(BlenderConnectionError, match=f"127.0.0.1:{port}"):
         client.send("ping")
+
+
+def test_every_command_carries_the_token() -> None:
+    script = [{"status": "success", "result": {}}, {"status": "success", "result": {}}]
+    with FakeBlender(script) as fake:
+        client = BlenderClient("127.0.0.1", fake.port, token=TOKEN)
+        client.send("ping")
+        client.send("get_scene_info", {"x": 1})
+        client.close()
+    assert [command["token"] for command in fake.received] == [TOKEN, TOKEN]
+    assert fake.received[1]["params"] == {"x": 1}
+
+
+def test_reads_the_token_file_again_after_a_reconnect() -> None:
+    script = [{"status": "success", "result": {}}, {"status": "success", "result": {}}]
+    with FakeBlender(script, close_after_each=True) as fake:
+        _write_token(fake.port, "first")
+        client = BlenderClient("127.0.0.1", fake.port)
+        client.send("ping")
+        _wait_until_closed(client)
+        _write_token(fake.port, "second")
+        client.send("ping")
+        client.close()
+    assert [command["token"] for command in fake.received] == ["first", "second"]
+
+
+def test_explicit_token_wins_over_the_file() -> None:
+    with FakeBlender([{"status": "success", "result": {}}]) as fake:
+        _write_token(fake.port, "from-file")
+        client = BlenderClient("127.0.0.1", fake.port, token="from-env")
+        client.send("ping")
+        client.close()
+    assert fake.received[0]["token"] == "from-env"
+
+
+def test_missing_token_file_names_the_path() -> None:
+    with FakeBlender([]) as fake:
+        client = BlenderClient("127.0.0.1", fake.port)
+        with pytest.raises(BlenderConnectionError, match="no token at") as caught:
+            client.send("ping")
+    assert str(token_path(fake.port)) in str(caught.value)
+    assert fake.received == []
