@@ -7,7 +7,13 @@ import socket
 import threading
 from typing import Any
 
-from blender_mcp.protocol import MAX_MESSAGE_BYTES, ProtocolError, decode_message, encode_message
+from blender_mcp.protocol import (
+    MAX_MESSAGE_BYTES,
+    ProtocolError,
+    decode_message,
+    encode_message,
+    token_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,11 +40,18 @@ class BlenderClient:
     Commands are serialized. A dropped connection is opened again on the
     next call, before the new command is written, so a retry never sends
     the same command twice.
+
+    Every command carries the add-on's token. Pass it explicitly (for a
+    remote Blender), or leave it out to read the file the add-on writes when
+    its server starts. The file is read again on every new connection, so a
+    restarted Blender with a new token is picked up.
     """
 
-    def __init__(self, host: str, port: int) -> None:
+    def __init__(self, host: str, port: int, token: str | None = None) -> None:
         self.host = host
         self.port = port
+        self._explicit_token = token
+        self._token: str | None = None
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
         self._buffer = bytearray()
@@ -48,9 +61,11 @@ class BlenderClient:
             self._reset()
 
     def send(self, command_type: str, params: dict[str, Any] | None = None) -> Any:
-        payload = encode_message({"type": command_type, "params": params or {}})
         with self._lock:
             self._ensure_connected()
+            payload = encode_message(
+                {"type": command_type, "params": params or {}, "token": self._token}
+            )
             try:
                 assert self._sock is not None
                 self._sock.sendall(payload)
@@ -99,10 +114,34 @@ class BlenderClient:
                 "Open Blender, enable the Blender MCP add-on, and start the "
                 "server in the 3D Viewport sidebar (press N, then MCP)."
             ) from exc
+        try:
+            token = self._load_token()
+        except BlenderConnectionError:
+            sock.close()
+            raise
         sock.settimeout(RESPONSE_TIMEOUT_SECONDS)
         self._sock = sock
+        self._token = token
         self._buffer.clear()
         logger.info("Connected to Blender at %s:%s", self.host, self.port)
+
+    def _load_token(self) -> str:
+        if self._explicit_token:
+            return self._explicit_token
+        path = token_path(self.port)
+        try:
+            token = path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            raise BlenderConnectionError(
+                f"Blender is listening on port {self.port}, but there is no token at "
+                f"{path}. Update the Blender MCP add-on to the same version as this "
+                "server, or set BLENDER_MCP_TOKEN when Blender is on another computer."
+            ) from None
+        except OSError as exc:
+            raise BlenderConnectionError(f"Could not read the token at {path}: {exc}") from exc
+        if not token:
+            raise BlenderConnectionError(f"The token file at {path} is empty.")
+        return token
 
     def _readline(self) -> bytes:
         if self._sock is None:
@@ -141,6 +180,7 @@ class BlenderClient:
     def _reset(self) -> None:
         sock = self._sock
         self._sock = None
+        self._token = None
         self._buffer.clear()
         if sock is not None:
             try:

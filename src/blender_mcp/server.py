@@ -6,16 +6,19 @@ Stdout belongs to the MCP transport. Logs go to stderr.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import logging
 import os
 import sys
 from typing import Annotated, Any, Literal
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Image, MCPServer
 from pydantic import Field
 
 from blender_mcp import __version__
 from blender_mcp.client import BlenderClient
+from blender_mcp.polyhaven import SOURCE, AssetType, PolyHaven, Resolution
 from blender_mcp.protocol import MAX_CODE_CHARS
 
 logger = logging.getLogger(__name__)
@@ -32,12 +35,16 @@ mcp = MCPServer(
         "Control the Blender scene open on this computer. Distances are meters "
         "and rotations are Euler radians in XYZ order. Call get_scene_info "
         "before using object names. Prefer the structured tools, and use "
-        "execute_python only when those tools cannot make the edit."
+        "execute_python only when those tools cannot make the edit. "
+        "execute_python is refused until the user ticks Allow Python in "
+        "Blender's MCP panel; if it is refused, ask the user. Call "
+        "get_viewport_screenshot to see the result of an edit."
     ),
     version=__version__,
 )
 
 _client: BlenderClient | None = None
+_polyhaven = PolyHaven()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -57,6 +64,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Blender add-on port. Defaults to BLENDER_PORT or 9876.",
     )
     args = parser.parse_args(argv)
+    # Only from the environment: a command-line flag would show in ps.
+    args.token = os.environ.get("BLENDER_MCP_TOKEN", "").strip() or None
     args.host = str(args.host).strip()
     if not args.host:
         parser.error("host must not be empty")
@@ -85,7 +94,11 @@ def _call(command_type: str, **params: Any) -> Any:
 
 @mcp.tool()
 def get_blender_status() -> dict[str, Any]:
-    """Check that Blender is reachable and return its version."""
+    """Check that Blender is reachable.
+
+    Returns the Blender version and python_allowed, which says whether
+    execute_python will run.
+    """
 
     return _call("ping")
 
@@ -209,6 +222,10 @@ def execute_python(code: str) -> dict[str, Any]:
     to result to return it. stdout and stderr are captured. This runs with
     Blender's privileges and can change or delete scene data.
 
+    Blender refuses this until the user ticks Allow Python in the MCP panel
+    of the 3D Viewport sidebar. If it is refused, ask the user to tick it, or
+    use the structured tools.
+
     Args:
         code: Python source to execute.
     """
@@ -216,6 +233,86 @@ def execute_python(code: str) -> dict[str, Any]:
     if len(code) > MAX_CODE_CHARS:
         raise ValueError(f"code exceeds {MAX_CODE_CHARS} characters")
     return _call("execute_python", code=code)
+
+
+@mcp.tool()
+def get_viewport_screenshot(
+    max_size: Annotated[int, Field(ge=64, le=2048)] = 1024,
+) -> Image:
+    """Capture the 3D Viewport as a JPEG image.
+
+    Use it to check the result of an edit. Needs Blender's window, so it
+    fails when Blender runs in background mode.
+
+    Args:
+        max_size: Longest side of the image in pixels.
+    """
+
+    result = _call("get_viewport_screenshot", max_size=max_size)
+    try:
+        data = base64.b64decode(result["data"], validate=True)
+    except (KeyError, TypeError, binascii.Error) as exc:
+        raise RuntimeError("Blender sent an unreadable screenshot") from exc
+    return Image(data=data, format="jpeg")
+
+
+@mcp.tool()
+def search_polyhaven(
+    asset_type: AssetType,
+    query: str | None = None,
+    category: str | None = None,
+    limit: Annotated[int, Field(ge=1, le=50)] = 10,
+) -> dict[str, Any]:
+    """Search free CC0 assets on Poly Haven (polyhaven.com).
+
+    Without a query, returns the most downloaded assets. Pass an id from the
+    results to import_polyhaven.
+
+    Args:
+        asset_type: hdris (environment lighting), textures (materials), or models.
+        query: Words to search for, such as "wooden chair" or "sunset".
+        category: Keep only assets in this category, such as furniture or outdoor.
+        limit: Most results to return.
+    """
+
+    results = _polyhaven.search(asset_type, query=query, category=category, limit=limit)
+    return {"source": SOURCE, "results": results}
+
+
+@mcp.tool()
+def import_polyhaven(
+    asset_id: str,
+    asset_type: AssetType,
+    resolution: Resolution = "1k",
+    object_name: str | None = None,
+) -> dict[str, Any]:
+    """Download a Poly Haven asset and add it to the scene.
+
+    hdris become the scene's world lighting (the old world is kept, unused).
+    models are appended into a new collection named after the asset.
+    textures become a material, given to object_name when you pass it.
+    The MCP server downloads the files, so Blender must run on the same computer.
+
+    Args:
+        asset_id: Id from search_polyhaven, such as WoodenChair_01.
+        asset_type: hdris, textures, or models.
+        resolution: Texture size. 1k is quickest; larger is sharper.
+        object_name: For textures, the object to give the material to.
+    """
+
+    files = _polyhaven.download(asset_id, asset_type, resolution)
+    if asset_type == "hdris":
+        result = _call("set_world_hdri", path=files["path"], name=asset_id)
+    elif asset_type == "models":
+        result = _call("import_blend_objects", path=files["path"], name=asset_id)
+    else:
+        result = _call(
+            "create_texture_material",
+            name=asset_id,
+            maps=files["maps"],
+            object_name=object_name,
+        )
+    return {"source": SOURCE, "asset": asset_id, "resolution": resolution, **result}
 
 
 def _configure_logging() -> None:
@@ -229,7 +326,7 @@ def _configure_logging() -> None:
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     global _client
-    _client = BlenderClient(args.host, args.port)
+    _client = BlenderClient(args.host, args.port, token=args.token)
     _configure_logging()
     logger.info("Blender MCP server targeting %s:%s", args.host, args.port)
     mcp.run(transport="stdio")
