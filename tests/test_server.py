@@ -72,6 +72,7 @@ def test_tools_are_registered() -> None:
         "get_viewport_screenshot",
         "search_polyhaven",
         "import_polyhaven",
+        "import_file",
         "rename_object",
         "duplicate_object",
         "set_parent",
@@ -135,6 +136,10 @@ def test_color_schema_bounds_each_channel() -> None:
         ("get_viewport_screenshot", {"shading": "SHINY"}),
         ("import_polyhaven", {"asset_id": "chair", "asset_type": "models", "target_size": 0}),
         ("import_polyhaven", {"asset_id": "chair", "asset_type": "models", "location": [0, 0]}),
+        ("import_file", {"path": "/m/chair.glb", "target_size": 0}),
+        ("import_file", {"path": "/m/chair.glb", "location": [0, 0]}),
+        ("import_file", {"path": "/m/notes.txt"}),
+        ("import_file", {"path": "chair.glb"}),
     ],
 )
 def test_bad_arguments_never_reach_blender(
@@ -330,3 +335,37 @@ def test_edit_tools_send_their_command(
     monkeypatch.setattr(server, "_client", client)
     asyncio.run(server.mcp.call_tool(tool_name, arguments))
     assert client.sent == [(command, params)]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "params"),
+    [
+        (
+            {"path": "/m/Meshy_Card.glb"},
+            {"name": "Meshy_Card"},
+        ),
+        (
+            {"path": "/m/Meshy_Card.glb", "name": "Card", "target_size": 0.1, "location": [1, 2, 0]},
+            {"name": "Card", "target_size": 0.1, "location": [1, 2, 0]},
+        ),
+    ],
+)
+def test_import_file_sends_the_cached_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, arguments: dict, params: dict
+) -> None:
+    staged_path = tmp_path / "imports" / "abc" / "Meshy_Card.glb"
+    calls: list[object] = []
+
+    def fake_stage(value: object) -> server.StagedModel:
+        calls.append(value)
+        return server.StagedModel(staged_path, skipped=["../far.png"])
+
+    client = RecordingClient({"collection": "Card", "warning": "Blender could not find 1 texture(s): a.png."})
+    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server, "stage_model", fake_stage)
+    result = asyncio.run(server.mcp.call_tool("import_file", arguments))
+    assert calls == [arguments["path"]]
+    assert client.sent == [("import_model_file", {"path": str(staged_path), **params})]
+    assert result.structured_content["file"] == "Meshy_Card.glb"
+    assert "could not find 1 texture" in result.structured_content["warning"]
+    assert "../far.png" in result.structured_content["warning"]

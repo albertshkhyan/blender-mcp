@@ -22,6 +22,7 @@ SCRATCH = Path(tempfile.mkdtemp(prefix="blender-mcp-smoke-"))
 os.environ["HOME"] = str(SCRATCH / "home")
 
 import bpy  # noqa: E402
+from mathutils import Euler  # noqa: E402
 
 import blender_mcp  # noqa: E402
 import blender_mcp.bridge as bridge  # noqa: E402
@@ -190,7 +191,7 @@ def _close(a, b, tolerance: float = 1e-4) -> bool:
 class Leftovers:
     """Remove whatever a check added, even when it fails halfway."""
 
-    KINDS = ("objects", "collections", "meshes", "materials")
+    KINDS = ("objects", "collections", "meshes", "materials", "images")
 
     def __enter__(self) -> "Leftovers":
         self.before = {kind: set(getattr(bpy.data, kind).keys()) for kind in self.KINDS}
@@ -412,6 +413,145 @@ def test_import_sizing() -> None:
         _refused("import_blend_objects", "target_size", path=str(path), name="smoke_sized", target_size=0)
         _refused("import_blend_objects", "location", path=str(path), name="smoke_sized", location=[1, 2])
         assert set(bpy.data.objects.keys()) == objects_before
+
+
+def test_rotation_modes() -> None:
+    """Rotation reads and writes XYZ Euler whatever mode the object stores.
+
+    glTF imports store quaternions; Blender ignores rotation_euler then.
+    """
+
+    wanted = (0.3, -0.2, 1.1)
+    expected = Euler(wanted, "XYZ").to_matrix()
+    with Leftovers():
+        for mode in ("QUATERNION", "AXIS_ANGLE", "ZXY", "XYZ"):
+            obj = bpy.data.objects[_ok("create_object", primitive="CUBE", name=f"SmokeRot{mode}")["name"]]
+            obj.rotation_mode = mode
+            moved = _ok("set_transform", name=obj.name, rotation=list(wanted))
+            bpy.context.view_layer.update()
+            actual = obj.matrix_world.to_3x3().normalized()
+            assert all(_close(row, want) for row, want in zip(actual, expected, strict=True)), (mode, actual)
+            assert moved["rotation_mode"] == mode, moved
+            assert _close(moved["rotation"], wanted), (mode, moved["rotation"])
+            assert _close(_ok("get_object_info", name=obj.name)["rotation"], wanted), mode
+
+
+def _export_sample(folder: Path) -> dict[str, Path]:
+    """A 2 x 4 x 1 m textured box written in every format import_model_file reads."""
+
+    folder.mkdir(parents=True, exist_ok=True)
+    texture = folder / "smoke_tex.png"
+    _save_image(texture, "SmokeTex", "PNG")
+    box = bpy.data.objects[_ok("create_object", primitive="CUBE", name="SmokeExport", location=[5, 5, 3], scale=[1, 2, 0.5])["name"]]
+    _ok("create_texture_material", name="smoke_tex", maps={"base_color": str(texture)}, object_name=box.name)
+    bridge._activate(box)
+    files = {suffix: folder / f"sample{suffix}" for suffix in (".glb", ".fbx", ".obj", ".stl", ".ply", ".usdc", ".usda", ".usdz")}
+    files[".gltf"] = folder / "separate" / "sample.gltf"
+    files[".gltf"].parent.mkdir()
+    bpy.ops.export_scene.gltf(filepath=str(files[".glb"]), export_format="GLB", use_selection=True)
+    bpy.ops.export_scene.gltf(filepath=str(files[".gltf"]), export_format="GLTF_SEPARATE", use_selection=True)
+    bpy.ops.export_scene.fbx(filepath=str(files[".fbx"]), use_selection=True)
+    bpy.ops.wm.obj_export(filepath=str(files[".obj"]), export_selected_objects=True)
+    bpy.ops.wm.stl_export(filepath=str(files[".stl"]), export_selected_objects=True)
+    bpy.ops.wm.ply_export(filepath=str(files[".ply"]), export_selected_objects=True)
+    for suffix in (".usdc", ".usda", ".usdz"):
+        bpy.ops.wm.usd_export(filepath=str(files[suffix]), selected_objects_only=True)
+    # A .usd file holds either encoding.
+    files[".usd"] = files[".usdc"].with_suffix(".usd")
+    files[".usd"].write_bytes(files[".usdc"].read_bytes())
+    for path in files.values():
+        assert path.is_file(), path
+    assert (files[".gltf"].parent / "sample.bin").is_file()
+    return files
+
+
+def test_model_files() -> None:
+    folder = bridge.CACHE_ROOT / "imports" / "smoke"
+    scene = bpy.context.scene
+    view_layer = bpy.context.view_layer
+    with Leftovers():
+        files = _export_sample(folder)
+        active_before = view_layer.active_layer_collection.collection
+        for suffix, path in sorted(files.items()):
+            name = f"smoke{suffix}"
+            made = _ok("import_model_file", path=str(path), name=name, target_size=2.0, location=[1, 2, 0])
+            collection = bpy.data.collections[made["collection"]]
+            assert collection.name in scene.collection.children, (suffix, made)
+            objects = [bpy.data.objects[item] for item in made["objects"]]
+            assert objects and all(obj in collection.all_objects[:] for obj in objects), (suffix, made)
+            assert all(obj not in scene.collection.objects[:] for obj in objects), suffix
+            assert name in made["objects"] and bpy.data.objects[name].type == "MESH", (suffix, made)
+            low, high = bridge._world_bounds(objects)
+            assert _close(high - low, (1, 2, 0.5), 1e-3), (suffix, low, high)
+            assert _close(made["size"], (1, 2, 0.5), 1e-3), (suffix, made)
+            assert _close(((low.x + high.x) / 2, (low.y + high.y) / 2, low.z), (1, 2, 0), 1e-3), (suffix, low)
+            assert made["polygons"] >= 6, (suffix, made)
+            assert view_layer.active_layer_collection.collection == active_before, suffix
+            if suffix not in {".stl", ".ply"}:
+                assert bpy.data.objects[name].active_material is not None, suffix
+                assert "warning" not in made, (suffix, made)
+
+        # Without a location the model keeps its place and stands on the floor.
+        kept = _ok("import_model_file", path=str(files[".glb"]), name="smoke_floor")
+        low, high = bridge._world_bounds([bpy.data.objects[item] for item in kept["objects"]])
+        assert _close(high - low, (2, 4, 1), 1e-3) and _close((low.x, low.y, low.z), (4, 3, 0), 1e-3), (low, high)
+
+        # glTF stores a quaternion. Rotation still works through set_transform.
+        imported = bpy.data.objects["smoke_floor"]
+        assert imported.rotation_mode == "QUATERNION"
+        _ok("set_transform", name="smoke_floor", rotation=[0, 0, 1.5708])
+        bpy.context.view_layer.update()
+        assert abs(imported.dimensions.x - 2) < 1e-3 and abs(high.y - low.y - 4) < 1e-3
+        turned = bridge._world_bounds([imported])
+        assert _close(turned[1] - turned[0], (4, 2, 1), 1e-3), turned
+
+        # A texture that cannot be found is reported.
+        lonely = folder / "lonely"
+        lonely.mkdir()
+        (lonely / "sample.obj").write_bytes((folder / "sample.obj").read_bytes())
+        lines = (folder / "sample.mtl").read_text().splitlines()
+        assert any(line.startswith("map_Kd ") for line in lines), lines
+        lines = ["map_Kd smoke_missing.png" if line.startswith("map_Kd ") else line for line in lines]
+        (lonely / "sample.mtl").write_text("\n".join(lines) + "\n")
+        warned = _ok("import_model_file", path=str(lonely / "sample.obj"), name="smoke_lonely")
+        assert "smoke_missing.png" in warned.get("warning", ""), warned
+
+        # A USD dome light leaves the scene's world alone.
+        dome = folder / "dome.usda"
+        dome.write_text(
+            '#usda 1.0\n(\n    upAxis = "Z"\n)\n\n'
+            'def Xform "root"\n{\n'
+            '    def Mesh "tri"\n    {\n'
+            "        int[] faceVertexCounts = [3]\n"
+            "        int[] faceVertexIndices = [0, 1, 2]\n"
+            "        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n    }\n"
+            '    def DomeLight "sky"\n    {\n'
+            "        float inputs:intensity = 2\n"
+            "        color3f inputs:color = (1, 0.5, 0.2)\n    }\n}\n"
+        )
+        world = scene.world
+        background = next(node for node in bridge._node_tree(world).nodes if node.type == "BACKGROUND")
+        world_before = (tuple(background.inputs["Color"].default_value), background.inputs["Strength"].default_value)
+        _ok("import_model_file", path=str(dome), name="smoke_dome")
+        assert scene.world == world
+        assert (tuple(background.inputs["Color"].default_value), background.inputs["Strength"].default_value) == world_before
+
+        # Refusals leave nothing behind.
+        broken = folder / "broken.glb"
+        broken.write_bytes(b"not a model")
+        outside = SCRATCH / "outside.glb"
+        outside.write_bytes(files[".glb"].read_bytes())
+        objects_before = set(bpy.data.objects.keys())
+        collections_before = set(bpy.data.collections.keys())
+        _refused("import_model_file", "could not import broken.glb", path=str(broken), name="x")
+        _refused("import_model_file", "only files under", path=str(outside), name="x")
+        _refused("import_model_file", "expected a", path=str(folder / "smoke_tex.png"), name="x")
+        _refused("import_model_file", "target_size", path=str(files[".glb"]), name="x", target_size=0)
+        _refused("import_model_file", "location", path=str(files[".glb"]), name="x", location=[1, 2])
+        _refused("import_model_file", "name", path=str(files[".glb"]))
+        assert set(bpy.data.objects.keys()) == objects_before
+        assert set(bpy.data.collections.keys()) == collections_before
+        assert view_layer.active_layer_collection.collection == active_before
 
 
 def _save_image(path: Path, name: str, file_format: str, float_buffer: bool = False) -> None:
@@ -757,6 +897,8 @@ def main() -> None:
     check("organize", test_organize)
     check("modifiers", test_modifiers)
     check("import_sizing", test_import_sizing)
+    check("rotation_modes", test_rotation_modes)
+    check("model_files", test_model_files)
     check("commands", test_commands)
     if FAILURES:
         raise RuntimeError(f"smoke test failed: {', '.join(FAILURES)}")

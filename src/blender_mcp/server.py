@@ -19,6 +19,7 @@ from pydantic import Field
 
 from blender_mcp import __version__
 from blender_mcp.client import BlenderClient
+from blender_mcp.local_files import StagedModel, default_name, stage_model
 from blender_mcp.polyhaven import SOURCE, AssetType, PolyHaven, Resolution
 from blender_mcp.protocol import MAX_CODE_CHARS
 
@@ -377,6 +378,51 @@ def import_polyhaven(
             object_name=object_name,
         )
     return {"source": SOURCE, "asset": asset_id, "resolution": resolution, **result}
+
+
+@mcp.tool(annotations=_hints("Import model file"))
+def import_file(
+    path: str,
+    name: str | None = None,
+    target_size: TargetSize | None = None,
+    location: Vector3 | None = None,
+) -> dict[str, Any]:
+    """Import a 3D model file from this computer: glTF, GLB, FBX, OBJ, STL, PLY, or USD.
+
+    The objects go into a new collection and stand on the floor. A file with
+    one top-level object names that object too. The MCP server first copies
+    the file, and the textures and buffers it names next to it, into its
+    cache, because Blender only imports from there. Blender must run on the
+    same computer. Files are not always in meters, so pass target_size when
+    the real size is known. The result gives the model's size in meters.
+
+    Args:
+        path: Absolute path of the file, such as /Users/me/Downloads/chair.glb.
+            Ends in .glb, .gltf, .fbx, .obj, .stl, .ply, .usd, .usda, .usdc,
+            or .usdz.
+        name: Name for the new collection, and for the object when the file
+            has one top-level object. Defaults to the file name.
+        target_size: Scale the model so its largest side is this many meters.
+        location: Where the bottom center of the model goes, in meters.
+            Without it, the model stays where the file put it, moved up or
+            down onto the floor.
+    """
+
+    staged = stage_model(path)
+    result = _call(
+        "import_model_file",
+        path=str(staged.path),
+        name=name if name is not None else default_name(path),
+        target_size=target_size,
+        location=location,
+    )
+    if staged.skipped:
+        note = (
+            f"Not copied, because they are not files inside the model's folder: "
+            f"{', '.join(staged.skipped[:10])}"
+        )
+        result["warning"] = f"{result['warning']} {note}" if result.get("warning") else note
+    return {"file": staged.path.name, **result}
 
 
 @mcp.tool(annotations=_hints("Rename object", idempotent=True))

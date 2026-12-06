@@ -30,7 +30,8 @@ Blender MCP connects an MCP client, such as Claude, Cursor, or any other client 
 - **Undo works.** Each edit is one step in Blender's undo history, named `MCP: <command>`. Ctrl+Z takes back the assistant's last change.
 - **The assistant can see.** It takes viewport screenshots in Solid, Material Preview, Rendered, or Wireframe, or through the scene camera.
 - **Free assets at real sizes.** Search Poly Haven's CC0 HDRIs, textures, and models. Downloads are checked against their checksums. Ask for a size, and a model is scaled to it and stands on the floor.
-- **Tools that do one thing each.** 22 tools cover the scene, objects, collections, modifiers, materials, and assets, so most work needs no Python.
+- **Your own model files.** Import glTF, GLB, FBX, OBJ, STL, PLY, or USD files from your computer, such as a model from an AI generator, at the size you ask for.
+- **Tools that do one thing each.** 23 tools cover the scene, objects, collections, modifiers, materials, and assets, so most work needs no Python.
 - **Clients know what each tool does.** Every tool says whether it only reads, deletes data, or reaches the internet, so your client can decide when to ask you first.
 
 ## Try asking
@@ -38,6 +39,7 @@ Blender MCP connects an MCP client, such as Claude, Cursor, or any other client 
 - *"What is in the scene?"*
 - *"Find a sunny outdoor HDRI on Poly Haven and use it as the world."*
 - *"Import a wooden chair from Poly Haven, 1 meter tall, next to the table."*
+- *"Import ~/Downloads/card.glb, 9 cm across."*
 - *"Bevel the edges of Table by 2 cm with 3 segments."*
 - *"Make 5 linked copies of Chair in a row, 1 meter apart, and put them in a collection called Furniture."*
 - *"Show me the scene through the camera in Material Preview."*
@@ -73,8 +75,8 @@ This is not the community [MCP for Blender](https://github.com/ahujasid/mcp-for-
    ```bash
    blender --command extension build \
      --source-dir addon/blender_mcp \
-     --output-filepath blender_mcp-0.3.0.zip
-   blender --command extension install-file -r user_default -e blender_mcp-0.3.0.zip
+     --output-filepath blender_mcp-0.3.1.zip
+   blender --command extension install-file -r user_default -e blender_mcp-0.3.1.zip
    ```
 
    You can also use **Edit → Preferences → Extensions → Install from Disk** and choose that zip.
@@ -85,7 +87,7 @@ This is not the community [MCP for Blender](https://github.com/ahujasid/mcp-for-
 
 Blender has to be open before a tool call. The MCP process itself can start earlier; it connects on the first call.
 
-**Upgrading:** install the new add-on zip and restart your MCP client. Use the add-on and the server from the same version: 0.2.0 added the token, and 0.3.0 adds commands an older add-on does not know.
+**Upgrading:** install the new add-on zip and restart your MCP client. Use the add-on and the server from the same version: 0.2.0 added the token, and 0.3.0 and 0.3.1 add commands an older add-on does not know.
 
 ### Cursor
 
@@ -151,9 +153,10 @@ For everyday use, prompt ideas, and troubleshooting, see the [user guide](docs/G
 | `apply_modifier` | Make a modifier's effect permanent |
 | `search_polyhaven` | Search free CC0 HDRIs, textures, and models on Poly Haven |
 | `import_polyhaven` | Download one and add it: HDRI as world lighting, texture as a material, model at the size you ask for |
+| `import_file` | Import a glTF, GLB, FBX, OBJ, STL, PLY, or USD file from this computer, at the size you ask for |
 | `execute_python` | Run Python in Blender, if you allow it. Assign `result` to return a value |
 
-Distances are meters. Rotation is Euler XYZ in radians. For an object with a parent, location, rotation, and scale are relative to the parent, as in Blender's own panel, and `get_object_info` also gives its `world_location`. The tools see the current scene only: objects that live only in another scene of the file are not listed and cannot be edited by name. `get_scene_info` lists at most 200 objects and says when the list is truncated.
+Distances are meters. Rotation is Euler XYZ in radians, also for objects that store a quaternion, such as glTF imports. For an object with a parent, location, rotation, and scale are relative to the parent, as in Blender's own panel, and `get_object_info` also gives its `world_location`. The tools see the current scene only: objects that live only in another scene of the file are not listed and cannot be edited by name. `get_scene_info` lists at most 200 objects and says when the list is truncated.
 
 Each command that changes the scene adds one step to Blender's undo history, named `MCP: <command>`. Ctrl+Z takes back the last MCP edit.
 
@@ -165,7 +168,7 @@ Every tool carries MCP annotations that say whether it only reads, deletes or ov
 
 ### Screenshots
 
-`get_viewport_screenshot` captures the largest 3D Viewport as it is on screen, including anything drawn over it. `shading` switches it to Solid, Material Preview, Rendered, or Wireframe for that one screenshot, and `camera_view` looks through the scene camera. Material Preview uses the scene's own world, so an imported HDRI shows. New materials need their shaders compiled first, so the add-on redraws until they are ready, for up to 20 seconds.
+`get_viewport_screenshot` captures the largest 3D Viewport as it is on screen, including anything drawn over it. `shading` switches it to Solid, Material Preview, Rendered, or Wireframe for that one screenshot, and `camera_view` looks through the scene camera. Material Preview uses the scene's own world, so an imported HDRI shows. New materials need their shaders compiled first, so the add-on redraws until they are ready, for up to 20 seconds. Afterwards the viewport goes back to its own shading and view.
 
 It needs Blender's window, so it does not work when Blender runs in background mode.
 
@@ -177,6 +180,12 @@ Because the files are downloaded on the computer that runs the MCP server, impor
 
 An HDRI becomes a new world (the old one is kept in the file). A texture becomes a Principled BSDF material with color, roughness, normal, and metallic maps where Poly Haven has them. A mesh needs a UV map to show a texture; the import warns when it has none. A model's collections are appended to the scene. With `target_size`, the model is scaled so its largest side is that many meters and stands on the floor. With `location`, its bottom center goes to that point.
 
+### Model files
+
+`import_file` takes the absolute path of a model on this computer. The MCP server copies it to `~/.cache/blender-mcp/imports/`, and Blender imports the copy. A .gltf brings the buffers and textures it names, and an .obj brings its .mtl files and their textures, when they sit in the model's folder or below it. For other formats only the file itself is copied, so embed their textures. Importing the same file again reuses its copy. Delete the folder to free space.
+
+The objects go into a new collection named after the file, or after the `name` you give. When the file has one top-level object with geometry, that object takes the name too. The model stands on the floor. With `target_size`, it is scaled so its largest side is that many meters. With `location`, its bottom center goes to that point. The result gives the model's size in meters and its polygon count, and a `warning` names any texture Blender could not find. A USD file's dome light does not change the scene's world.
+
 ## Security
 
 The default bind address is loopback, so only programs on this computer can connect. Every command must carry the token the add-on wrote when its server started. On macOS and Linux the token file can be read only by your user account (mode 600), so other users on the computer cannot send commands. A connection with a missing or wrong token gets an error and is closed.
@@ -186,6 +195,8 @@ The default bind address is loopback, so only programs on this computer can conn
 A web page can send an HTTP request to `127.0.0.1`. The add-on closes any connection whose line is not a JSON object, so the request line of an HTTP request ends it before its body is read.
 
 **Allow Remote** lets the add-on listen on another address. A client on another computer needs the token: press **Copy Token** in the MCP panel and set it as `BLENDER_MCP_TOKEN` in that client's MCP config. The token and commands travel unencrypted, so anyone who can watch that network can read the token. Use it only on a network you trust, and do not expose the port to the internet.
+
+`import_file` reads a model file the client names, if your account can read it. It takes only the model types listed above, and it copies the files a model names only from inside the model's folder. Blender's importers can still load a texture that a model names by its absolute path, as they do when you open the file in Blender yourself.
 
 A command that times out is not rolled back if Blender had already started it. Check the scene, and press Ctrl+Z in Blender if you do not want the edit.
 
