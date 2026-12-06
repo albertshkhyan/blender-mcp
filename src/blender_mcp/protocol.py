@@ -7,10 +7,23 @@ JSON escaping keeps any newline inside a string inside that one line.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
-MAX_MESSAGE_BYTES = 2_000_000
+# Keep these equal to addon/blender_mcp/bridge.py.
+MAX_MESSAGE_BYTES = 8_000_000
 MAX_CODE_CHARS = 100_000
+
+
+def token_path(port: int) -> Path:
+    """File where the add-on writes the token for a server on this port."""
+    return Path.home() / ".blender-mcp" / f"token-{port}"
+
+
+def cache_root() -> Path:
+    """Folder for downloaded assets. The add-on only imports files under it."""
+    return Path.home() / ".cache" / "blender-mcp"
+
 
 class ProtocolError(ValueError):
     """A message could not be encoded or decoded."""
