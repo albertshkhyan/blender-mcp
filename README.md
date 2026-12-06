@@ -1,16 +1,56 @@
-# Blender MCP
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="Blender MCP logo" width="128" height="128">
+</p>
 
-[![CI](https://github.com/albertshkhyan/blender-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/albertshkhyan/blender-mcp/actions/workflows/ci.yml)
+<h1 align="center">Blender MCP</h1>
 
-A local bridge between an MCP client (Cursor, Claude, or anything that speaks the Model Context Protocol) and a Blender scene that is already open.
+<p align="center">
+  <strong>Let your AI assistant build in Blender.</strong><br>
+  Every edit can be undone. The assistant can look at its work. Python stays off until you allow it.
+</p>
+
+<p align="center">
+  <a href="https://github.com/albertshkhyan/blender-mcp/actions/workflows/ci.yml"><img src="https://github.com/albertshkhyan/blender-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/Blender-4.2%2B-e87d0d" alt="Blender 4.2 or later">
+  <img src="https://img.shields.io/badge/Python-3.12-3776ab" alt="Python 3.12">
+  <img src="https://img.shields.io/badge/MCP-22%20tools-4fb8ff" alt="22 MCP tools">
+</p>
+
+<p align="center">
+  <img src="docs/assets/hero.jpg" alt="Blender's viewport in Rendered mode, looking through the camera at a reading corner: an armchair, a potted plant, a side table, a footstool, a rug, and three picture frames on a wooden floor" width="900">
+</p>
+<p align="center"><sub>Built through blender-mcp in Blender 5.2. The HDRI, the floor and wall textures, and the furniture come from <a href="https://polyhaven.com">Poly Haven</a> at real-world sizes. The footstool, rug, and frames are primitives with Bevel, Solidify, and Array modifiers.</sub></p>
+
+Blender MCP connects an MCP client, such as Claude, Cursor, or any other client that speaks the [Model Context Protocol](https://modelcontextprotocol.io), to a Blender scene that is already open. You ask in plain words. The assistant inspects the scene, adds and arranges objects, adds modifiers, brings in free assets, and takes screenshots to check its work.
+
+## Why this one
+
+- **Safe by default.** Every command needs a token that Blender writes when it starts. The add-on listens only on this computer unless you turn on **Allow Remote**. `execute_python` is refused until you turn on **Allow Python**.
+- **Undo works.** Each edit is one step in Blender's undo history, named `MCP: <command>`. Ctrl+Z takes back the assistant's last change.
+- **The assistant can see.** It takes viewport screenshots in Solid, Material Preview, Rendered, or Wireframe, or through the scene camera.
+- **Free assets at real sizes.** Search Poly Haven's CC0 HDRIs, textures, and models. Downloads are checked against their checksums. Ask for a size, and a model is scaled to it and stands on the floor.
+- **Tools that do one thing each.** 22 tools cover the scene, objects, collections, modifiers, materials, and assets, so most work needs no Python.
+- **Clients know what each tool does.** Every tool says whether it only reads, deletes data, or reaches the internet, so your client can decide when to ask you first.
+
+## Try asking
+
+- *"What is in the scene?"*
+- *"Find a sunny outdoor HDRI on Poly Haven and use it as the world."*
+- *"Import a wooden chair from Poly Haven, 1 meter tall, next to the table."*
+- *"Bevel the edges of Table by 2 cm with 3 segments."*
+- *"Make 5 linked copies of Chair in a row, 1 meter apart, and put them in a collection called Furniture."*
+- *"Show me the scene through the camera in Material Preview."*
+
+More prompts and good habits are in the [user guide](docs/GUIDE.md).
+
+## How it works
 
 ```
 MCP client  --stdio-->  blender-mcp  --TCP JSON lines-->  Blender add-on
 ```
 
 The add-on listens on `127.0.0.1:9876` and runs commands on Blender's main thread. The MCP server is a separate process. It does not run inside Blender, and it does not import `bpy`.
-
-It can inspect the scene; add, arrange, and organize objects; add modifiers such as Bevel and Array; look at the viewport; bring in free assets from [Poly Haven](https://polyhaven.com) at a real-world size; and, if you allow it, run a Python script. Every edit is one undo step in Blender.
 
 This is not the community [MCP for Blender](https://github.com/ahujasid/mcp-for-blender) project (formerly `blender-mcp`; the `blender-mcp` package on PyPI now installs it), and it is not the official Blender Lab MCP server. Run this one from a checkout with `uv`, as below, not with `uvx blender-mcp`.
 
@@ -149,6 +189,15 @@ A web page can send an HTTP request to `127.0.0.1`. The add-on closes any connec
 
 A command that times out is not rolled back if Blender had already started it. Check the scene, and press Ctrl+Z in Blender if you do not want the edit.
 
+## What's next
+
+- **0.4:** lights, camera, and render settings, with renders that run as background jobs.
+- **0.5:** a scene doctor that finds common mistakes, such as unapplied scale or a textured mesh with no UV map, and fixes the safe ones.
+- **0.6:** keyframes, actions, and constraints.
+- **0.7:** more free assets, from ambientCG and Blender's online asset libraries.
+
+The full plan is in the [roadmap](docs/ROADMAP.md). Ideas and bug reports are welcome in [issues](https://github.com/albertshkhyan/blender-mcp/issues).
+
 ## Project layout
 
 ```
@@ -181,4 +230,4 @@ CI runs `pytest` and `uv build` on pushes to `main` and on pull requests. The Bl
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). If blender-mcp is useful to you, a star on GitHub helps other people find it.
