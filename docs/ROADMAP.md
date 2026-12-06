@@ -1,6 +1,6 @@
 # Roadmap
 
-This is the plan for blender-mcp after 0.3.0. It comes from a look at other Blender MCP servers, Blender's own extension and asset-library work, free asset sites, and common Blender best practices. Sources are listed at the end. Versions are ordered by value; any of them can change.
+This is the plan for blender-mcp after 0.3.0. It comes from a look at other Blender MCP servers, Blender's own extension and asset-library work, free asset sites, and common Blender best practices. Sources are listed at the end. Versions are ordered by value; any of them can change. An audit of awesome-blender, with a plan for an add-on catalog the model can search and install from, is in [AWESOME-BLENDER-AUDIT.md](AWESOME-BLENDER-AUDIT.md).
 
 ## Where 0.3.0 stands
 
