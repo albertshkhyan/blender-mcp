@@ -19,6 +19,7 @@ import shutil
 import socket
 import tempfile
 import threading
+import time
 import traceback
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -26,6 +27,7 @@ from typing import Any, Callable
 
 import bmesh
 import bpy
+from mathutils import Matrix, Vector
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 9876
@@ -173,6 +175,24 @@ def parse_command(raw: bytes) -> dict[str, Any]:
     return command
 
 
+def _push_undo(message: str) -> bool:
+    """Make the edit its own Ctrl+Z step. Blender only pushes steps for operators."""
+
+    if bpy.app.background:
+        return False
+    window_manager = bpy.context.window_manager
+    windows = list(window_manager.windows) if window_manager is not None else []
+    if not windows:
+        return False
+    try:
+        with bpy.context.temp_override(window=windows[0]):
+            bpy.ops.ed.undo_push(message=message)
+    except Exception as exc:
+        print(f"Blender MCP: could not add an undo step: {exc}")
+        return False
+    return True
+
+
 def dispatch(command: dict[str, Any]) -> dict[str, Any]:
     try:
         command_type = command.get("type")
@@ -186,7 +206,10 @@ def dispatch(command: dict[str, Any]) -> dict[str, Any]:
         handler = HANDLERS.get(command_type)
         if handler is None:
             return _error(f"unknown command: {command_type}")
-        return {"status": "success", "result": handler(params)}
+        result = handler(params)
+        if command_type in MUTATING:
+            _push_undo(f"MCP: {command_type}")
+        return {"status": "success", "result": result}
     except Exception as exc:
         message = str(exc).strip() or exc.__class__.__name__
         if len(message) > MAX_ERROR_CHARS:
@@ -563,12 +586,20 @@ def _object_info(obj: bpy.types.Object) -> dict[str, Any]:
         "parent": obj.parent.name if obj.parent else None,
         "materials": materials,
     }
+    if obj.parent is not None:
+        # location, rotation, and scale are relative to the parent.
+        info["world_location"] = _vec(obj.matrix_world.translation)
     primitive = obj.get("mcp_primitive")
     if isinstance(primitive, str):
         info["primitive"] = primitive
     if obj.type == "MESH" and obj.data is not None:
         info["vertices"] = len(obj.data.vertices)
         info["polygons"] = len(obj.data.polygons)
+        if obj.data.users > 1:
+            info["mesh_users"] = obj.data.users
+    modifiers = getattr(obj, "modifiers", None)
+    if modifiers:
+        info["modifiers"] = [_modifier_info(modifier) for modifier in modifiers]
     try:
         info["visible"] = bool(obj.visible_get())
     except RuntimeError:
@@ -587,11 +618,11 @@ def _unique_name(base: str) -> str:
 
 
 def _build_cube(bm: bmesh.types.BMesh) -> None:
-    bmesh.ops.create_cube(bm, size=2.0)
+    bmesh.ops.create_cube(bm, size=2.0, calc_uvs=True)
 
 
 def _build_sphere(bm: bmesh.types.BMesh) -> None:
-    bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=1.0)
+    bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=1.0, calc_uvs=True)
 
 
 def _build_cylinder(bm: bmesh.types.BMesh) -> None:
@@ -603,6 +634,7 @@ def _build_cylinder(bm: bmesh.types.BMesh) -> None:
         radius1=1.0,
         radius2=1.0,
         depth=2.0,
+        calc_uvs=True,
     )
 
 
@@ -615,6 +647,7 @@ def _build_cone(bm: bmesh.types.BMesh) -> None:
         radius1=1.0,
         radius2=0.0,
         depth=2.0,
+        calc_uvs=True,
     )
 
 
@@ -634,11 +667,16 @@ def _create_mesh(primitive: str, name: str) -> bpy.types.Mesh:
             [],
             [(0, 1, 2, 3)],
         )
+        uv_layer = mesh.uv_layers.new(name="UVMap")
+        for loop, uv in zip(uv_layer.data, ((0, 0), (1, 0), (1, 1), (0, 1)), strict=True):
+            loop.uv = uv
         mesh.update()
         return mesh
 
     bm = bmesh.new()
     try:
+        # Without a UV map, an image texture shows as one flat color.
+        bm.loops.layers.uv.new("UVMap")
         _BMESH_BUILDERS[primitive](bm)
         bm.normal_update()
         bm.to_mesh(mesh)
@@ -890,6 +928,8 @@ def import_blend_objects(params: dict[str, Any]) -> dict[str, Any]:
 
     path = _cache_file(params.get("path"), {".blend"})
     name = _require_name(params.get("name"))
+    target_size = _target_size(params.get("target_size"))
+    location = _vec3(params["location"], "location") if params.get("location") is not None else None
     with bpy.data.libraries.load(str(path), link=False) as (data_from, data_to):
         data_to.collections = list(data_from.collections)
     appended = [item for item in data_to.collections if item is not None]
@@ -920,12 +960,66 @@ def import_blend_objects(params: dict[str, Any]) -> dict[str, Any]:
         for item in roots:
             bpy.data.collections.remove(item)
         raise ValueError(f"{path.name} has no objects to import")
+    if target_size is not None or location is not None:
+        _place(kept, target_size, location)
     _refresh()
     return {
         "collections": [item.name for item in roots],
         "objects": [obj.name for obj in kept[:OBJECT_LIST_LIMIT]],
         "object_count": len(kept),
     }
+
+
+GEOMETRY_TYPES = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
+
+
+def _world_bounds(objects: list[bpy.types.Object]) -> tuple[Vector, Vector]:
+    """World-space box around the objects' geometry. Empties and other
+    objects without geometry count only when nothing else has any."""
+
+    _refresh()
+    points = [
+        obj.matrix_world @ Vector(corner)
+        for obj in objects
+        if obj.type in GEOMETRY_TYPES
+        for corner in obj.bound_box
+    ]
+    if not points:
+        points = [obj.matrix_world.translation.copy() for obj in objects]
+    low = Vector((min(p.x for p in points), min(p.y for p in points), min(p.z for p in points)))
+    high = Vector((max(p.x for p in points), max(p.y for p in points), max(p.z for p in points)))
+    return low, high
+
+
+def _target_size(value: Any) -> float | None:
+    if value is None:
+        return None
+    size = _number(value, "target_size")
+    if not 0 < size <= 1000:
+        raise ValueError("target_size must be more than 0 and at most 1000 meters")
+    return size
+
+
+def _place(
+    objects: list[bpy.types.Object],
+    target_size: float | None,
+    location: tuple[float, float, float] | None,
+) -> None:
+    """Scale the group so its largest side is target_size, and stand its bottom
+    center on location. Without a location it lands on the floor where it is."""
+
+    factor = 1.0
+    low, high = _world_bounds(objects)
+    if target_size is not None:
+        largest = max(high - low)
+        if largest > 0:
+            factor = target_size / largest
+    pivot = Vector(((low.x + high.x) / 2, (low.y + high.y) / 2, low.z))
+    target = Vector(location) if location is not None else Vector((pivot.x, pivot.y, 0.0))
+    move = Matrix.Translation(target) @ Matrix.Scale(factor, 4) @ Matrix.Translation(-pivot)
+    for obj in objects:
+        if obj.parent is None or obj.parent not in objects:
+            obj.matrix_world = move @ obj.matrix_world
 
 
 TEXTURE_ROLES = ("base_color", "roughness", "metallic", "normal")
@@ -971,11 +1065,18 @@ def create_texture_material(params: dict[str, Any]) -> dict[str, Any]:
     if obj is not None:
         _assign_material(obj, material)
     _refresh()
-    return {
+    result: dict[str, Any] = {
         "material": material.name,
         "maps": list(paths),
         "object": obj.name if obj is not None else None,
     }
+    if obj is not None and obj.type == "MESH" and not obj.data.uv_layers:
+        result["warning"] = (
+            f"{obj.name} has no UV map, so the texture shows as one flat color. "
+            "Unwrap it in Blender (UV > Smart UV Project), or use a primitive "
+            "from create_object, which has one."
+        )
+    return result
 
 
 def _find_view3d() -> tuple[Any, Any, Any]:
@@ -999,18 +1100,68 @@ def _find_view3d() -> tuple[Any, Any, Any]:
     return best[1], best[2], best[3]
 
 
+SHADING_TYPES = ("WIREFRAME", "SOLID", "MATERIAL", "RENDERED")
+SHADER_WAIT_SECONDS = 20.0
+
+
+def _draw_until_ready(window: Any, area: Any, region: Any) -> bool:
+    """Redraw until Blender has compiled the shaders it needs for this view.
+
+    New materials and HDRIs compile on their first draw in Material Preview or
+    Rendered. Until then the viewport shows them blank. Returns False if they
+    were still compiling after SHADER_WAIT_SECONDS.
+    """
+
+    deadline = time.monotonic() + SHADER_WAIT_SECONDS
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        # The first draws start the compile job; it is not running before them.
+        for _ in range(3):
+            bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+        while bpy.app.is_job_running("SHADER_COMPILATION"):
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.05)
+            bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+        bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+    return True
+
+
 def get_viewport_screenshot(params: dict[str, Any]) -> dict[str, Any]:
     max_size = params.get("max_size", 1024)
     if isinstance(max_size, bool) or not isinstance(max_size, int) or not 64 <= max_size <= 2048:
         raise ValueError("max_size must be a whole number from 64 to 2048")
+    shading = params.get("shading")
+    if shading is not None and shading not in SHADING_TYPES:
+        raise ValueError(f"shading must be one of {', '.join(SHADING_TYPES)}")
+    camera_view = params.get("camera_view", False)
+    if not isinstance(camera_view, bool):
+        raise ValueError("camera_view must be true or false")
     if bpy.app.background:
         raise RuntimeError(
             "a screenshot needs Blender's window, and Blender is running in background mode"
         )
+    if camera_view and _scene().camera is None:
+        raise ValueError("the scene has no active camera")
     window, area, region = _find_view3d()
+    space = area.spaces.active
+    saved = {
+        "type": space.shading.type,
+        "use_scene_world": space.shading.use_scene_world,
+        "use_scene_lights": space.shading.use_scene_lights,
+        "view_perspective": space.region_3d.view_perspective,
+    }
     folder = tempfile.mkdtemp(prefix="blender-mcp-")
     image = None
     try:
+        if shading is not None:
+            space.shading.type = shading
+            if shading == "MATERIAL":
+                # Show the scene's own world and lights, such as an imported HDRI.
+                space.shading.use_scene_world = True
+                space.shading.use_scene_lights = True
+        if camera_view:
+            space.region_3d.view_perspective = "CAMERA"
+        shaders_ready = _draw_until_ready(window, area, region)
         png_path = os.path.join(folder, "viewport.png")
         with bpy.context.temp_override(window=window, area=area, region=region):
             bpy.ops.screen.screenshot_area(filepath=png_path)
@@ -1030,10 +1181,16 @@ def get_viewport_screenshot(params: dict[str, Any]) -> dict[str, Any]:
         if image is not None:
             bpy.data.images.remove(image)
         shutil.rmtree(folder, ignore_errors=True)
+        space.shading.type = saved["type"]
+        space.shading.use_scene_world = saved["use_scene_world"]
+        space.shading.use_scene_lights = saved["use_scene_lights"]
+        space.region_3d.view_perspective = saved["view_perspective"]
+        area.tag_redraw()
     return {
         "format": "jpeg",
         "width": width,
         "height": height,
+        "shaders_ready": shaders_ready,
         "data": base64.b64encode(data).decode("ascii"),
     }
 
@@ -1108,6 +1265,347 @@ def _jsonable(value: Any, depth: int = 0) -> Any:
     return str(value)
 
 
+def _bool(value: Any, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} must be true or false")
+    return value
+
+
+def _scene_collection(name: Any) -> bpy.types.Collection:
+    """A collection in the current scene. None means the scene's own root collection."""
+
+    scene = _scene()
+    if name is None:
+        return scene.collection
+    wanted = _require_name(name)
+    if wanted == scene.collection.name:
+        return scene.collection
+    for collection in scene.collection.children_recursive:
+        if collection.name == wanted:
+            return collection
+    raise ValueError(f"collection not found in scene {scene.name}: {wanted}")
+
+
+def _scene_collections() -> set[bpy.types.Collection]:
+    scene = _scene()
+    return {scene.collection, *scene.collection.children_recursive}
+
+
+def rename_object(params: dict[str, Any]) -> dict[str, Any]:
+    obj = _object(_require_name(params.get("name")))
+    new_name = _require_name(params.get("new_name"))
+    if new_name != obj.name and new_name in bpy.data.objects:
+        raise ValueError(f"object already exists: {new_name}")
+    old_name = obj.name
+    obj.name = new_name
+    info = _object_info(obj)
+    info["previous_name"] = old_name
+    return info
+
+
+def duplicate_object(params: dict[str, Any]) -> dict[str, Any]:
+    obj = _object(_require_name(params.get("name")))
+    linked = _bool(params.get("linked", False), "linked")
+    new_name = params.get("new_name")
+    if new_name is not None:
+        new_name = _require_name(new_name)
+        if new_name in bpy.data.objects:
+            raise ValueError(f"object already exists: {new_name}")
+    location = _vec3(params["location"], "location") if params.get("location") is not None else None
+    copy = obj.copy()
+    if not linked and obj.data is not None:
+        copy.data = obj.data.copy()
+    if new_name is not None:
+        copy.name = new_name
+    collections = [item for item in obj.users_collection if item in _scene_collections()]
+    for collection in collections or [_scene().collection]:
+        collection.objects.link(copy)
+    if location is not None:
+        copy.location = location
+    _refresh()
+    info = _object_info(copy)
+    info["linked"] = linked
+    return info
+
+
+def set_parent(params: dict[str, Any]) -> dict[str, Any]:
+    obj = _object(_require_name(params.get("name")))
+    parent_name = params.get("parent")
+    _refresh()
+    world = obj.matrix_world.copy()
+    if parent_name is None:
+        obj.parent = None
+    else:
+        parent = _object(_require_name(parent_name))
+        ancestor = parent
+        while ancestor is not None:
+            if ancestor == obj:
+                raise ValueError(f"{parent.name} is {obj.name} or one of its children")
+            ancestor = ancestor.parent
+        obj.parent = parent
+        obj.matrix_parent_inverse = Matrix.Identity(4)
+    # Keep the object where it is on screen.
+    obj.matrix_world = world
+    _refresh()
+    return _object_info(obj)
+
+
+def create_collection(params: dict[str, Any]) -> dict[str, Any]:
+    name = _require_name(params.get("name"))
+    if name in bpy.data.collections:
+        raise ValueError(f"collection already exists: {name}")
+    parent = _scene_collection(params.get("parent"))
+    collection = bpy.data.collections.new(name)
+    parent.children.link(collection)
+    return {"collection": collection.name, "parent": parent.name}
+
+
+def move_to_collection(params: dict[str, Any]) -> dict[str, Any]:
+    names = params.get("names")
+    if not isinstance(names, list) or not 1 <= len(names) <= OBJECT_LIST_LIMIT:
+        raise ValueError(f"names must be a list of 1 to {OBJECT_LIST_LIMIT} object names")
+    objects = [_object(_require_name(name)) for name in names]
+    target = _scene_collection(params.get("collection"))
+    in_scene = _scene_collections()
+    for obj in objects:
+        for collection in list(obj.users_collection):
+            if collection in in_scene and collection != target:
+                collection.objects.unlink(obj)
+        if target not in obj.users_collection:
+            target.objects.link(obj)
+    _refresh()
+    return {"collection": target.name, "objects": [obj.name for obj in objects]}
+
+
+def set_shading(params: dict[str, Any]) -> dict[str, Any]:
+    obj = _object(_require_name(params.get("name")))
+    smooth = _bool(params.get("smooth"), "smooth")
+    if obj.type != "MESH" or obj.data is None:
+        raise ValueError(f"{obj.name} is not a mesh")
+    if smooth:
+        obj.data.shade_smooth()
+    else:
+        obj.data.shade_flat()
+    _refresh()
+    return {"name": obj.name, "smooth": smooth, "mesh_users": obj.data.users}
+
+
+def _run_object_operator(obj: bpy.types.Object, operator: Callable[..., Any], **kwargs: Any) -> None:
+    override = {
+        "object": obj,
+        "active_object": obj,
+        "selected_objects": [obj],
+        "selected_editable_objects": [obj],
+    }
+    try:
+        with bpy.context.temp_override(**override):
+            result = operator(**kwargs)
+    except RuntimeError as exc:
+        raise ValueError(str(exc).replace("Error: ", "").strip()) from None
+    if "FINISHED" not in result:
+        raise ValueError(f"Blender could not run this on {obj.name}")
+
+
+def apply_transform(params: dict[str, Any]) -> dict[str, Any]:
+    obj = _object(_require_name(params.get("name")))
+    location = _bool(params.get("location", False), "location")
+    rotation = _bool(params.get("rotation", False), "rotation")
+    scale = _bool(params.get("scale", True), "scale")
+    if not (location or rotation or scale):
+        raise ValueError("apply at least one of location, rotation, or scale")
+    data = obj.data
+    if data is not None and getattr(data, "users", 1) > 1:
+        raise ValueError(
+            f"{obj.name} shares its data with {data.users - 1} other object(s). "
+            "Duplicate it without linked first, or apply on the original."
+        )
+    _run_object_operator(
+        obj,
+        bpy.ops.object.transform_apply,
+        location=location,
+        rotation=rotation,
+        scale=scale,
+    )
+    _refresh()
+    return _object_info(obj)
+
+
+# What add_modifier and set_modifier may change, per type. Anything else needs Python.
+MODIFIER_SETTINGS: dict[str, dict[str, str]] = {
+    "BEVEL": {
+        "width": "float",
+        "segments": "int",
+        "limit_method": "enum",
+        "angle_limit": "float",
+        "affect": "enum",
+        "harden_normals": "bool",
+        "profile": "float",
+    },
+    "SUBSURF": {"levels": "int", "render_levels": "int", "subdivision_type": "enum"},
+    "MIRROR": {
+        "use_axis": "bool3",
+        "use_bisect_axis": "bool3",
+        "mirror_object": "object",
+        "use_clip": "bool",
+        "use_mirror_merge": "bool",
+        "merge_threshold": "float",
+    },
+    "ARRAY": {
+        "count": "int",
+        "fit_type": "enum",
+        "use_relative_offset": "bool",
+        "relative_offset_displace": "vec3",
+        "use_constant_offset": "bool",
+        "constant_offset_displace": "vec3",
+        "use_object_offset": "bool",
+        "offset_object": "object",
+    },
+    "SOLIDIFY": {"thickness": "float", "offset": "float", "use_even_offset": "bool"},
+    "BOOLEAN": {"operation": "enum", "object": "object", "solver": "enum"},
+    "WELD": {"merge_threshold": "float", "mode": "enum"},
+}
+MODIFIER_OWNERS = {"MESH", "CURVE", "SURFACE", "FONT"}
+# Each subdivision level makes four times the faces. Higher values can hang Blender.
+MODIFIER_INT_LIMITS: dict[tuple[str, str], tuple[int, int]] = {
+    ("SUBSURF", "levels"): (0, 6),
+    ("SUBSURF", "render_levels"): (0, 6),
+    ("BEVEL", "segments"): (1, 100),
+    ("ARRAY", "count"): (1, 1000),
+}
+
+
+def _modifier_value(modifier_type: str, value: Any, kind: str, key: str) -> Any:
+    if kind == "float":
+        return _number(value, key)
+    if kind == "int":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{key} must be a whole number")
+        low, high = MODIFIER_INT_LIMITS.get((modifier_type, key), (-(2**31), 2**31 - 1))
+        if not low <= value <= high:
+            raise ValueError(f"{key} must be from {low} to {high}")
+        return value
+    if kind == "bool":
+        return _bool(value, key)
+    if kind == "enum":
+        if not isinstance(value, str):
+            raise ValueError(f"{key} must be a string")
+        return value.upper()
+    if kind == "vec3":
+        return _vec3(value, key)
+    if kind == "bool3":
+        if not isinstance(value, list) or len(value) != 3 or not all(isinstance(v, bool) for v in value):
+            raise ValueError(f"{key} must be a list of 3 true/false values")
+        return tuple(value)
+    if value is None:
+        return None
+    return _object(_require_name(value))
+
+
+def _apply_modifier_settings(modifier: bpy.types.Modifier, settings: Any) -> None:
+    if settings is None:
+        return
+    if not isinstance(settings, dict):
+        raise ValueError("settings must be an object")
+    allowed = MODIFIER_SETTINGS.get(modifier.type)
+    if allowed is None:
+        raise ValueError(f"{modifier.type} modifiers can only be changed with Python")
+    for key, value in settings.items():
+        kind = allowed.get(key)
+        if kind is None:
+            raise ValueError(
+                f"{modifier.type} has no setting {key!r}. Allowed: {', '.join(sorted(allowed))}"
+            )
+        try:
+            setattr(modifier, key, _modifier_value(modifier.type, value, kind, key))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key}: {exc}") from None
+
+
+def _modifier_info(modifier: bpy.types.Modifier) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "name": modifier.name,
+        "type": modifier.type,
+        "show_viewport": modifier.show_viewport,
+    }
+    for key, kind in MODIFIER_SETTINGS.get(modifier.type, {}).items():
+        value = getattr(modifier, key, None)
+        if kind == "object":
+            info[key] = value.name if value is not None else None
+        elif kind in {"vec3", "bool3"}:
+            info[key] = [round(item, 6) if isinstance(item, float) else item for item in value]
+        elif isinstance(value, float):
+            info[key] = round(value, 6)
+        else:
+            info[key] = value
+    return info
+
+
+def _modifier(obj: bpy.types.Object, name: Any) -> bpy.types.Modifier:
+    wanted = _require_name(name)
+    modifier = obj.modifiers.get(wanted)
+    if modifier is None:
+        present = ", ".join(item.name for item in obj.modifiers) or "none"
+        raise ValueError(f"{obj.name} has no modifier {wanted}. It has: {present}")
+    return modifier
+
+
+def add_modifier(params: dict[str, Any]) -> dict[str, Any]:
+    obj = _object(_require_name(params.get("name")))
+    if obj.type not in MODIFIER_OWNERS:
+        raise ValueError(f"{obj.name} is a {obj.type} and cannot have modifiers")
+    modifier_type = str(params.get("modifier_type", "")).strip().upper()
+    if modifier_type not in MODIFIER_SETTINGS:
+        raise ValueError(f"modifier_type must be one of {', '.join(MODIFIER_SETTINGS)}")
+    label = params.get("modifier_name")
+    label = _require_name(label) if label is not None else modifier_type.title()
+    modifier = obj.modifiers.new(name=label, type=modifier_type)
+    if modifier is None:
+        raise ValueError(f"Blender would not add a {modifier_type} modifier to {obj.name}")
+    try:
+        _apply_modifier_settings(modifier, params.get("settings"))
+    except Exception:
+        obj.modifiers.remove(modifier)
+        raise
+    _refresh()
+    return {"name": obj.name, "modifier": _modifier_info(modifier)}
+
+
+def set_modifier(params: dict[str, Any]) -> dict[str, Any]:
+    obj = _object(_require_name(params.get("name")))
+    modifier = _modifier(obj, params.get("modifier_name"))
+    settings = params.get("settings")
+    if not isinstance(settings, dict) or not settings:
+        raise ValueError("settings must be an object with at least one setting")
+    _apply_modifier_settings(modifier, settings)
+    _refresh()
+    return {"name": obj.name, "modifier": _modifier_info(modifier)}
+
+
+def remove_modifier(params: dict[str, Any]) -> dict[str, Any]:
+    obj = _object(_require_name(params.get("name")))
+    modifier = _modifier(obj, params.get("modifier_name"))
+    removed = modifier.name
+    obj.modifiers.remove(modifier)
+    _refresh()
+    return {"name": obj.name, "removed": removed}
+
+
+def apply_modifier(params: dict[str, Any]) -> dict[str, Any]:
+    obj = _object(_require_name(params.get("name")))
+    modifier = _modifier(obj, params.get("modifier_name"))
+    if obj.data is not None and obj.data.users > 1:
+        raise ValueError(
+            f"{obj.name} shares its mesh with {obj.data.users - 1} other object(s), "
+            "so applying would change them too. Duplicate it without linked first."
+        )
+    applied = modifier.name
+    _run_object_operator(obj, bpy.ops.object.modifier_apply, modifier=applied)
+    _refresh()
+    info = _object_info(obj)
+    info["applied"] = applied
+    return info
+
+
 HANDLERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "ping": ping,
     "get_scene_info": get_scene_info,
@@ -1121,4 +1619,23 @@ HANDLERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "set_world_hdri": set_world_hdri,
     "import_blend_objects": import_blend_objects,
     "create_texture_material": create_texture_material,
+    "rename_object": rename_object,
+    "duplicate_object": duplicate_object,
+    "set_parent": set_parent,
+    "create_collection": create_collection,
+    "move_to_collection": move_to_collection,
+    "set_shading": set_shading,
+    "apply_transform": apply_transform,
+    "add_modifier": add_modifier,
+    "set_modifier": set_modifier,
+    "remove_modifier": remove_modifier,
+    "apply_modifier": apply_modifier,
+}
+
+# Commands that change the scene. Each success becomes one Ctrl+Z step.
+MUTATING = frozenset(HANDLERS) - {
+    "ping",
+    "get_scene_info",
+    "get_object_info",
+    "get_viewport_screenshot",
 }

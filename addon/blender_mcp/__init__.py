@@ -8,7 +8,7 @@ from . import bridge
 bl_info = {
     "name": "Blender MCP",
     "author": "albertshkhyan",
-    "version": (0, 2, 0),
+    "version": (0, 3, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > MCP",
     "description": "Listen on localhost so an MCP client can inspect and edit the open scene",
