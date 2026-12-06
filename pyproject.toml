@@ -1,0 +1,39 @@
+[project]
+name = "blender-mcp"
+version = "0.1.0"
+description = "MCP server and Blender add-on for inspecting and editing the open scene"
+readme = "README.md"
+authors = [
+    { name = "albertshkhyan" }
+]
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["blender", "mcp", "model-context-protocol", "3d"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
+dependencies = [
+    "mcp>=2,<3",
+    "pydantic>=2",
+]
+
+[project.urls]
+Repository = "https://github.com/albertshkhyan/blender-mcp"
+Issues = "https://github.com/albertshkhyan/blender-mcp/issues"
+
+[project.scripts]
+blender-mcp = "blender_mcp.server:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"

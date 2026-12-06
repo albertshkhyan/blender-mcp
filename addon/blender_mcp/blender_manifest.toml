@@ -1,0 +1,14 @@
+schema_version = "1.0.0"
+id = "blender_mcp"
+version = "0.1.0"
+name = "Blender MCP"
+tagline = "Control the open scene from an MCP client"
+maintainer = "albertshkhyan"
+type = "add-on"
+website = "https://github.com/albertshkhyan/blender-mcp"
+tags = ["Development", "System"]
+blender_version_min = "4.2.0"
+license = ["SPDX:MIT"]
+
+[permissions]
+network = "Listen on a local port for an MCP client"
