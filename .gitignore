@@ -15,3 +15,7 @@ wheels/
 *.blend
 *.blend1
 *.zip
+
+# Claude Code local settings and hookify rules
+.claude/*.local.md
+.claude/settings.local.json
