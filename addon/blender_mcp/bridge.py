@@ -27,7 +27,7 @@ from typing import Any, Callable
 
 import bmesh
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Euler, Matrix, Quaternion, Vector
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 9876
@@ -579,7 +579,7 @@ def _object_info(obj: bpy.types.Object) -> dict[str, Any]:
         "name": obj.name,
         "type": obj.type,
         "location": _vec(obj.location),
-        "rotation": _vec(obj.rotation_euler),
+        "rotation": _vec(_rotation_xyz(obj)),
         "rotation_mode": obj.rotation_mode,
         "scale": _vec(obj.scale),
         "dimensions": _vec(obj.dimensions),
@@ -605,6 +605,39 @@ def _object_info(obj: bpy.types.Object) -> dict[str, Any]:
     except RuntimeError:
         pass
     return info
+
+
+def _rotation_xyz(obj: bpy.types.Object) -> Euler:
+    """The object's rotation as XYZ Euler, whatever mode it stores it in.
+
+    glTF imports store a quaternion. Blender ignores rotation_euler then.
+    """
+
+    mode = obj.rotation_mode
+    if mode == "XYZ":
+        return obj.rotation_euler
+    if mode == "QUATERNION":
+        return obj.rotation_quaternion.normalized().to_euler("XYZ")
+    if mode == "AXIS_ANGLE":
+        angle, *axis = obj.rotation_axis_angle
+        return Quaternion(axis, angle).to_euler("XYZ")
+    return obj.rotation_euler.to_matrix().to_euler("XYZ")
+
+
+def _set_rotation_xyz(obj: bpy.types.Object, rotation: tuple[float, float, float]) -> None:
+    """Set an XYZ Euler rotation in the mode the object already uses."""
+
+    euler = Euler(rotation, "XYZ")
+    mode = obj.rotation_mode
+    if mode == "XYZ":
+        obj.rotation_euler = euler
+    elif mode == "QUATERNION":
+        obj.rotation_quaternion = euler.to_quaternion()
+    elif mode == "AXIS_ANGLE":
+        axis, angle = euler.to_quaternion().to_axis_angle()
+        obj.rotation_axis_angle = (angle, *axis)
+    else:
+        obj.rotation_euler = euler.to_matrix().to_euler(mode)
 
 
 def _unique_name(base: str) -> str:
@@ -785,7 +818,7 @@ def set_transform(params: dict[str, Any]) -> dict[str, Any]:
         obj.location = _vec3(params["location"], "location")
         has_change = True
     if "rotation" in params:
-        obj.rotation_euler = _vec3(params["rotation"], "rotation")
+        _set_rotation_xyz(obj, _vec3(params["rotation"], "rotation"))
         has_change = True
     if "scale" in params:
         obj.scale = _vec3(params["scale"], "scale")
@@ -1022,6 +1055,153 @@ def _place(
             obj.matrix_world = move @ obj.matrix_world
 
 
+# File suffix -> importer operator, and options that keep the import to the model.
+MODEL_IMPORTERS: dict[str, tuple[str, str, dict[str, Any]]] = {
+    ".glb": ("import_scene", "gltf", {}),
+    ".gltf": ("import_scene", "gltf", {}),
+    ".fbx": ("import_scene", "fbx", {}),
+    ".obj": ("wm", "obj_import", {}),
+    ".stl": ("wm", "stl_import", {}),
+    ".ply": ("wm", "ply_import", {}),
+    # Otherwise a USD dome light rewrites the scene's world background.
+    ".usd": ("wm", "usd_import", {"create_world_material": False}),
+    ".usda": ("wm", "usd_import", {"create_world_material": False}),
+    ".usdc": ("wm", "usd_import", {"create_world_material": False}),
+    ".usdz": ("wm", "usd_import", {"create_world_material": False}),
+}
+
+
+def _pointers(data: Any) -> set[int]:
+    return {item.as_pointer() for item in data}
+
+
+def _layer_collection(view_layer: Any, collection: bpy.types.Collection) -> Any:
+    def find(layer: Any) -> Any:
+        if layer.collection == collection:
+            return layer
+        for child in layer.children:
+            found = find(child)
+            if found is not None:
+                return found
+        return None
+
+    return find(view_layer.layer_collection)
+
+
+def _run_importer(path: Path) -> None:
+    group, name, wanted = MODEL_IMPORTERS[path.suffix.lower()]
+    operator = getattr(getattr(bpy.ops, group), name)
+    # Options a future or older Blender lacks are left out, not an error.
+    known = {prop.identifier for prop in operator.get_rna_type().properties}
+    options = {key: value for key, value in wanted.items() if key in known}
+    window_manager = bpy.context.window_manager
+    windows = list(window_manager.windows) if window_manager is not None else []
+    override = {"window": windows[0]} if windows else {}
+    try:
+        with bpy.context.temp_override(**override):
+            result = operator(filepath=str(path), **options)
+    except RuntimeError as exc:
+        reason = str(exc).replace("Error: ", "").strip() or "the importer failed"
+        raise ValueError(f"Blender could not import {path.name}: {reason}") from None
+    if "FINISHED" not in result:
+        raise ValueError(f"Blender could not import {path.name}")
+
+
+def import_model_file(params: dict[str, Any]) -> dict[str, Any]:
+    """Import a glTF, FBX, OBJ, STL, PLY, or USD file into a new collection.
+
+    The model stands on the floor: at location when given, otherwise where the
+    file put it, raised or lowered so its bottom is at zero.
+    """
+
+    path = _cache_file(params.get("path"), set(MODEL_IMPORTERS))
+    name = _require_name(params.get("name"))
+    target_size = _target_size(params.get("target_size"))
+    location = _vec3(params["location"], "location") if params.get("location") is not None else None
+
+    scene = _scene()
+    view_layer = bpy.context.view_layer
+    before_objects = _pointers(bpy.data.objects)
+    before_collections = _pointers(bpy.data.collections)
+    before_images = _pointers(bpy.data.images)
+    collection = bpy.data.collections.new(name)
+    scene.collection.children.link(collection)
+    previous_active = view_layer.active_layer_collection.collection
+    try:
+        # Importers add objects to the active collection.
+        view_layer.active_layer_collection = _layer_collection(view_layer, collection)
+        _run_importer(path)
+        added = [obj for obj in bpy.data.objects if obj.as_pointer() not in before_objects]
+        if not added:
+            raise ValueError(f"{path.name} has no objects to import")
+    except Exception:
+        for obj in [obj for obj in bpy.data.objects if obj.as_pointer() not in before_objects]:
+            bpy.data.objects.remove(obj, do_unlink=True)
+        for item in [item for item in bpy.data.collections if item.as_pointer() not in before_collections]:
+            bpy.data.collections.remove(item)
+        raise
+    finally:
+        restored = _layer_collection(view_layer, previous_active)
+        if restored is not None:
+            view_layer.active_layer_collection = restored
+
+    # Anything an importer put elsewhere in the scene moves into the new collection.
+    in_scene = _scene_collections()
+    added_collections = [
+        item
+        for item in bpy.data.collections
+        if item.as_pointer() not in before_collections and item != collection
+    ]
+    for item in added_collections:
+        for parent in in_scene:
+            if parent.as_pointer() in before_collections and item.name in parent.children:
+                parent.children.unlink(item)
+                if item.name not in collection.children and item not in collection.children_recursive:
+                    collection.children.link(item)
+    for obj in added:
+        if obj not in collection.all_objects[:]:
+            for owner in list(obj.users_collection):
+                if owner in in_scene:
+                    owner.objects.unlink(obj)
+            collection.objects.link(obj)
+
+    # The one top-level object that holds geometry takes the name. USD files
+    # also bring an empty for their materials.
+    roots = [obj for obj in added if obj.parent is None or obj.parent not in added]
+    holders = [
+        obj
+        for obj in roots
+        if obj.type in GEOMETRY_TYPES or any(child.type in GEOMETRY_TYPES for child in obj.children_recursive)
+    ]
+    if len(holders or roots) == 1:
+        (holders or roots)[0].name = name
+    _place(added, target_size, location)
+    low, high = _world_bounds(added)
+    _refresh()
+
+    result: dict[str, Any] = {
+        "collection": collection.name,
+        "objects": [obj.name for obj in added[:OBJECT_LIST_LIMIT]],
+        "object_count": len(added),
+        "size": _vec(high - low),
+        "polygons": sum(len(obj.data.polygons) for obj in added if obj.type == "MESH" and obj.data),
+    }
+    missing = sorted(
+        image.name
+        for image in bpy.data.images
+        if image.as_pointer() not in before_images
+        and image.source == "FILE"
+        and image.packed_file is None
+        and not Path(bpy.path.abspath(image.filepath)).is_file()
+    )
+    if missing:
+        result["warning"] = (
+            f"Blender could not find {len(missing)} texture(s): {', '.join(missing[:10])}. "
+            "Keep textures in the model's folder, or embed them in the file."
+        )
+    return result
+
+
 TEXTURE_ROLES = ("base_color", "roughness", "metallic", "normal")
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".exr", ".tif", ".tiff"}
 
@@ -1144,11 +1324,15 @@ def get_viewport_screenshot(params: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("the scene has no active camera")
     window, area, region = _find_view3d()
     space = area.spaces.active
+    view = space.region_3d
     saved = {
         "type": space.shading.type,
         "use_scene_world": space.shading.use_scene_world,
         "use_scene_lights": space.shading.use_scene_lights,
-        "view_perspective": space.region_3d.view_perspective,
+        "view_perspective": view.view_perspective,
+        "view_rotation": view.view_rotation.copy(),
+        "view_location": view.view_location.copy(),
+        "view_distance": view.view_distance,
     }
     folder = tempfile.mkdtemp(prefix="blender-mcp-")
     image = None
@@ -1160,7 +1344,7 @@ def get_viewport_screenshot(params: dict[str, Any]) -> dict[str, Any]:
                 space.shading.use_scene_world = True
                 space.shading.use_scene_lights = True
         if camera_view:
-            space.region_3d.view_perspective = "CAMERA"
+            view.view_perspective = "CAMERA"
         shaders_ready = _draw_until_ready(window, area, region)
         png_path = os.path.join(folder, "viewport.png")
         with bpy.context.temp_override(window=window, area=area, region=region):
@@ -1184,7 +1368,11 @@ def get_viewport_screenshot(params: dict[str, Any]) -> dict[str, Any]:
         space.shading.type = saved["type"]
         space.shading.use_scene_world = saved["use_scene_world"]
         space.shading.use_scene_lights = saved["use_scene_lights"]
-        space.region_3d.view_perspective = saved["view_perspective"]
+        # Leaving camera view turns the view to the camera's angle; turn it back.
+        view.view_perspective = saved["view_perspective"]
+        view.view_rotation = saved["view_rotation"]
+        view.view_location = saved["view_location"]
+        view.view_distance = saved["view_distance"]
         area.tag_redraw()
     return {
         "format": "jpeg",
@@ -1618,6 +1806,7 @@ HANDLERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "get_viewport_screenshot": get_viewport_screenshot,
     "set_world_hdri": set_world_hdri,
     "import_blend_objects": import_blend_objects,
+    "import_model_file": import_model_file,
     "create_texture_material": create_texture_material,
     "rename_object": rename_object,
     "duplicate_object": duplicate_object,

@@ -51,6 +51,17 @@ Found while testing in Blender 5.2, and fixed in 0.3.0:
 - Primitives had no UV map, so a Poly Haven texture showed as one flat color. They have one now, and a texture import warns about a mesh without one.
 - For an object with a parent, `location` is relative to the parent. `get_object_info` now also gives `world_location`.
 
+## 0.3.1: your own model files (done in 0.3.1)
+
+- `import_file` imports a glTF, GLB, FBX, OBJ, STL, PLY, or USD file from this computer into its own collection. It takes `target_size` and `location`, and the model stands on the floor. The MCP server copies the file into `~/.cache/blender-mcp/imports/` first, with the buffers and textures a .gltf names and the .mtl files and textures an .obj names, so Blender still imports only from the cache.
+- The import returns the model's size and polygon count, and warns about textures Blender could not find.
+
+Found while testing a Meshy GLB in Blender 5.2, and fixed in 0.3.1:
+
+- `set_transform` reported a new rotation but did not turn glTF imports. The glTF importer stores rotation as a quaternion, and the tools wrote Euler angles, which Blender ignores then. Rotation now works in every rotation mode, and `get_object_info` reports it as XYZ Euler.
+- A `camera_view` screenshot left the viewport turned to the camera's angle. The view now goes back to where it was.
+- Blender's USD importer rewrites the scene's world background from a dome light. `import_file` turns that off.
+
 ## 0.4: light, camera, render
 
 - Lights: add and set type, power, color, and size.
@@ -88,7 +99,6 @@ A `fix_scene` tool applies only the safe fixes (apply scale, recalculate normals
 
 - **ambientCG**: CC0 materials and HDRIs, with a public API and no key.
 - **Blender's remote asset libraries**: Blender 5.2 added online asset libraries. [extensions.blender.org](https://extensions.blender.org/asset-libraries/) lists eight as of December 2026, including Poly Haven Lite, ambientCG Lite, and Blender Studio's Charge open movie library. Blender's Python API has `remote_url` on asset libraries and an asset download operator. Going through Blender's own libraries could replace per-site downloaders, so this starts with a short spike.
-- `import_file` for glTF, FBX, OBJ, and USD files from the download folder or a folder the user approves, with `target_size`.
 
 Not planned, and why:
 

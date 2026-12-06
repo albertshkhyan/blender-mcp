@@ -15,7 +15,7 @@ If either step fails, see [Troubleshooting](#troubleshooting).
 - **Delete the default cube first.** It sits at the origin, where imports land.
 - **Ask to see the result.** After a big change, ask for a screenshot. The model gets an image of the viewport and can catch misplaced or missing objects. Ask for Material Preview to see textures and the HDRI, or for the camera view to see the final framing. The viewport switches back afterwards.
 - **Undo with Ctrl+Z.** Each MCP edit is one step in Blender's undo history, so Ctrl+Z takes back the last one. **Edit → Undo History** lists them as `MCP: create_object` and so on.
-- **Give imports a size.** Ask for *"a chair 1 meter tall"*. Models come in at their file's size otherwise, and files are not always in meters.
+- **Give imports a size.** Ask for *"a chair 1 meter tall"*. Models come in at their file's size otherwise, and files are not always in meters. This goes for your own files and for models from AI generators too.
 - **Apply scale before bevels and modifiers.** A scaled cube bevels unevenly. Ask to apply its scale first.
 - **Name things as you go.** Ask for names when you create objects (*"add a cube called Table"*). Later requests can then refer to them by name.
 - **Start Poly Haven at 1k.** It downloads fastest. Ask for 2k or 4k once you like the asset.
@@ -60,6 +60,13 @@ Free assets from Poly Haven:
 
 An HDRI becomes a new world. The old world stays in the file, so you can switch back in the World properties. A texture becomes a material named after the asset. A model arrives in its own collection. Given a size, it is scaled to that size and stands on the floor.
 
+Your own model files:
+
+- *"Import /Users/me/Downloads/chair.glb, 1 meter tall."*
+- *"Import ~/Downloads/card.glb as Card, 9 cm across, at 0, 0, 1."*
+
+`import_file` reads glTF, GLB, FBX, OBJ, STL, PLY, and USD files. Give the file's full path. The model arrives in its own collection, named after the file, and stands on the floor. A .glb holds its textures, so it is the safest choice. A .gltf or .obj brings textures that sit in its folder. For other formats, embed the textures in the file.
+
 ## When to turn on Allow Python
 
 Turn it on for edits the structured tools cannot make yet, such as lights, cameras, render settings, animation, or modifiers other than the seven built in. Click **Allow Python** in the MCP panel. It turns itself off when Blender restarts.
@@ -78,6 +85,9 @@ While it is on, the client can run any Python inside Blender with your user acco
 | `unknown command: rename_object` (or another new tool) | The add-on is older than the MCP server. | Install the add-on zip from the same version as the server. |
 | `shares its mesh with 1 other object(s)` | The object is a linked copy. Applying would change the other copies too. | Ask for a copy without `linked` and apply on that, or in Blender use **Object → Relations → Make Single User → Object & Data** first. |
 | A texture shows as one flat color | The mesh has no UV map. `import_polyhaven` says so in a `warning`. | In Blender, select the object, press Tab, then **UV → Smart UV Project**. Primitives from `create_object` already have a UV map. |
+| `path must be absolute` | `import_file` got a bare file name, so the server cannot tell where it is. | Give the full path, such as `/Users/me/Downloads/chair.glb` or `~/Downloads/chair.glb`. |
+| `cannot import notes.txt. Supported files: ...` | The file is not a model type `import_file` reads. | Export it as glTF (.glb) from the app that made it. |
+| `Blender could not find 1 texture(s)` | A texture the model names is not in the model's folder. | Keep the textures in the model's folder, or export a .glb, which holds them. |
 | A screenshot still says *Compiling shaders* | Shaders took longer than the 20 seconds the add-on waits. | Ask for the screenshot again. |
 | An object moved somewhere unexpected after `set_transform` | It has a parent, so its location is relative to the parent. | Ask the model to check `world_location` in `get_object_info`, or clear the parent first. |
 | `a screenshot needs Blender's window` | Blender is running in background mode. | Open Blender with its window. |
