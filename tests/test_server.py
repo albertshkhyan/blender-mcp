@@ -72,6 +72,17 @@ def test_tools_are_registered() -> None:
         "get_viewport_screenshot",
         "search_polyhaven",
         "import_polyhaven",
+        "rename_object",
+        "duplicate_object",
+        "set_parent",
+        "create_collection",
+        "move_to_collection",
+        "set_shading",
+        "apply_transform",
+        "add_modifier",
+        "set_modifier",
+        "remove_modifier",
+        "apply_modifier",
     }
 
 
@@ -118,6 +129,12 @@ def test_color_schema_bounds_each_channel() -> None:
         ("set_transform", {"name": "Cube", "location": [1, 2]}),
         ("create_object", {"primitive": "CUBE", "scale": [1, 1, 1, 1]}),
         ("set_material", {"name": "Cube", "color": [2, 0, 0]}),
+        ("move_to_collection", {"names": [], "collection": "Props"}),
+        ("move_to_collection", {"names": ["A"] * 201, "collection": "Props"}),
+        ("add_modifier", {"name": "Cube", "modifier_type": "DECIMATE"}),
+        ("get_viewport_screenshot", {"shading": "SHINY"}),
+        ("import_polyhaven", {"asset_id": "chair", "asset_type": "models", "target_size": 0}),
+        ("import_polyhaven", {"asset_id": "chair", "asset_type": "models", "location": [0, 0]}),
     ],
 )
 def test_bad_arguments_never_reach_blender(
@@ -153,7 +170,16 @@ def test_screenshot_returns_jpeg_image_content(monkeypatch: pytest.MonkeyPatch) 
     assert image.type == "image"
     assert image.mime_type == "image/jpeg"
     assert base64.b64decode(image.data) == jpeg
-    assert client.sent == [("get_viewport_screenshot", {"max_size": 512})]
+    assert client.sent == [("get_viewport_screenshot", {"max_size": 512, "camera_view": False})]
+
+
+def test_screenshot_passes_shading_and_camera_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = RecordingClient({"data": base64.b64encode(b"\xff\xd8\xff").decode()})
+    monkeypatch.setattr(server, "_client", client)
+    server.get_viewport_screenshot(shading="MATERIAL", camera_view=True)
+    assert client.sent == [
+        ("get_viewport_screenshot", {"max_size": 1024, "shading": "MATERIAL", "camera_view": True})
+    ]
 
 
 def test_screenshot_rejects_out_of_range_size(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -173,12 +199,32 @@ class FakePolyHaven:
 
 
 @pytest.mark.parametrize(
-    ("asset_type", "files", "command", "params"),
+    ("asset_type", "options", "files", "command", "params"),
     [
-        ("hdris", {"path": "/c/sky.hdr"}, "set_world_hdri", {"path": "/c/sky.hdr", "name": "sky"}),
-        ("models", {"path": "/c/m.blend"}, "import_blend_objects", {"path": "/c/m.blend", "name": "sky"}),
+        (
+            "hdris",
+            {},
+            {"path": "/c/sky.hdr"},
+            "set_world_hdri",
+            {"path": "/c/sky.hdr", "name": "sky"},
+        ),
+        (
+            "models",
+            {},
+            {"path": "/c/m.blend"},
+            "import_blend_objects",
+            {"path": "/c/m.blend", "name": "sky"},
+        ),
+        (
+            "models",
+            {"target_size": 1.5, "location": [1, 2, 0]},
+            {"path": "/c/m.blend"},
+            "import_blend_objects",
+            {"path": "/c/m.blend", "name": "sky", "target_size": 1.5, "location": [1, 2, 0]},
+        ),
         (
             "textures",
+            {"object_name": "Cube"},
             {"maps": {"base_color": "/c/d.jpg"}},
             "create_texture_material",
             {"name": "sky", "maps": {"base_color": "/c/d.jpg"}, "object_name": "Cube"},
@@ -186,14 +232,101 @@ class FakePolyHaven:
     ],
 )
 def test_import_polyhaven_sends_the_matching_command(
-    monkeypatch: pytest.MonkeyPatch, asset_type: str, files: dict, command: str, params: dict
+    monkeypatch: pytest.MonkeyPatch,
+    asset_type: str,
+    options: dict,
+    files: dict,
+    command: str,
+    params: dict,
 ) -> None:
     client = RecordingClient({"done": True})
     fake = FakePolyHaven(files)
     monkeypatch.setattr(server, "_client", client)
     monkeypatch.setattr(server, "_polyhaven", fake)
-    result = server.import_polyhaven("sky", asset_type, "2k", object_name="Cube")
+    result = server.import_polyhaven("sky", asset_type, "2k", **options)
     assert fake.calls == [("sky", asset_type, "2k")]
     assert client.sent == [(command, params)]
     assert result["done"] is True
     assert "Poly Haven" in result["source"]
+
+
+@pytest.mark.parametrize(
+    ("asset_type", "options"),
+    [
+        ("hdris", {"target_size": 2.0}),
+        ("textures", {"location": [0, 0, 0]}),
+        ("hdris", {"object_name": "Cube"}),
+        ("models", {"object_name": "Cube"}),
+    ],
+)
+def test_import_polyhaven_refuses_options_for_other_types(
+    monkeypatch: pytest.MonkeyPatch, asset_type: str, options: dict
+) -> None:
+    fake = FakePolyHaven({})
+    monkeypatch.setattr(server, "_client", RecordingClient({}))
+    monkeypatch.setattr(server, "_polyhaven", fake)
+    with pytest.raises(ValueError, match="only for"):
+        server.import_polyhaven("sky", asset_type, "1k", **options)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "command", "params"),
+    [
+        ("rename_object", {"name": "A", "new_name": "B"}, "rename_object", {"name": "A", "new_name": "B"}),
+        ("duplicate_object", {"name": "A"}, "duplicate_object", {"name": "A", "linked": False}),
+        (
+            "duplicate_object",
+            {"name": "A", "new_name": "B", "linked": True, "location": [1, 0, 0]},
+            "duplicate_object",
+            {"name": "A", "new_name": "B", "linked": True, "location": [1, 0, 0]},
+        ),
+        ("set_parent", {"name": "A", "parent": "B"}, "set_parent", {"name": "A", "parent": "B"}),
+        ("set_parent", {"name": "A"}, "set_parent", {"name": "A"}),
+        ("create_collection", {"name": "Props"}, "create_collection", {"name": "Props"}),
+        (
+            "move_to_collection",
+            {"names": ["A", "B"], "collection": "Props"},
+            "move_to_collection",
+            {"names": ["A", "B"], "collection": "Props"},
+        ),
+        ("set_shading", {"name": "A", "smooth": True}, "set_shading", {"name": "A", "smooth": True}),
+        (
+            "apply_transform",
+            {"name": "A"},
+            "apply_transform",
+            {"name": "A", "location": False, "rotation": False, "scale": True},
+        ),
+        (
+            "add_modifier",
+            {"name": "A", "modifier_type": "BEVEL", "settings": {"width": 0.02}},
+            "add_modifier",
+            {"name": "A", "modifier_type": "BEVEL", "settings": {"width": 0.02}},
+        ),
+        (
+            "set_modifier",
+            {"name": "A", "modifier_name": "Bevel", "settings": {"segments": 3}},
+            "set_modifier",
+            {"name": "A", "modifier_name": "Bevel", "settings": {"segments": 3}},
+        ),
+        (
+            "remove_modifier",
+            {"name": "A", "modifier_name": "Bevel"},
+            "remove_modifier",
+            {"name": "A", "modifier_name": "Bevel"},
+        ),
+        (
+            "apply_modifier",
+            {"name": "A", "modifier_name": "Bevel"},
+            "apply_modifier",
+            {"name": "A", "modifier_name": "Bevel"},
+        ),
+    ],
+)
+def test_edit_tools_send_their_command(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, arguments: dict, command: str, params: dict
+) -> None:
+    client = RecordingClient({"name": "A"})
+    monkeypatch.setattr(server, "_client", client)
+    asyncio.run(server.mcp.call_tool(tool_name, arguments))
+    assert client.sent == [(command, params)]

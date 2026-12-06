@@ -165,6 +165,253 @@ def test_screenshot_needs_a_window() -> None:
     bad = bridge.dispatch({"type": "get_viewport_screenshot", "params": {"max_size": 9999}})
     assert bad["status"] == "error"
     assert "max_size" in bad["message"]
+    shading = bridge.dispatch({"type": "get_viewport_screenshot", "params": {"shading": "SHINY"}})
+    assert shading["status"] == "error"
+    assert "shading" in shading["message"]
+
+
+def _ok(command: str, **params) -> dict:
+    reply = bridge.dispatch({"type": command, "params": params})
+    assert reply["status"] == "success", (command, params, reply)
+    return reply["result"]
+
+
+def _refused(command: str, needle: str, **params) -> str:
+    reply = bridge.dispatch({"type": command, "params": params})
+    assert reply["status"] == "error", (command, params, reply)
+    assert needle in reply["message"], (needle, reply["message"])
+    return reply["message"]
+
+
+def _close(a, b, tolerance: float = 1e-4) -> bool:
+    return all(abs(x - y) <= tolerance for x, y in zip(a, b, strict=True))
+
+
+class Leftovers:
+    """Remove whatever a check added, even when it fails halfway."""
+
+    KINDS = ("objects", "collections", "meshes", "materials")
+
+    def __enter__(self) -> "Leftovers":
+        self.before = {kind: set(getattr(bpy.data, kind).keys()) for kind in self.KINDS}
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        for kind in self.KINDS:
+            data = getattr(bpy.data, kind)
+            for name in set(data.keys()) - self.before[kind]:
+                if name in data:
+                    data.remove(data[name])
+        return False
+
+
+def test_undo_is_skipped_in_background() -> None:
+    assert bridge._push_undo("MCP: smoke") is False
+    assert "create_object" in bridge.MUTATING
+    assert "apply_modifier" in bridge.MUTATING
+    assert not {"ping", "get_scene_info", "get_object_info", "get_viewport_screenshot"} & bridge.MUTATING
+    assert bridge.MUTATING <= set(bridge.HANDLERS)
+
+
+def test_organize() -> None:
+    with Leftovers():
+        _ok("create_object", primitive="CUBE", name="SmokeOrg")
+        renamed = _ok("rename_object", name="SmokeOrg", new_name="SmokeBox")
+        assert renamed["name"] == "SmokeBox" and renamed["previous_name"] == "SmokeOrg"
+        _refused("rename_object", "already exists", name="SmokeBox", new_name="Camera")
+        _refused("rename_object", "not found", name="SmokeOrg", new_name="Other")
+
+        linked = _ok("duplicate_object", name="SmokeBox", new_name="SmokeTwin", linked=True)
+        assert linked["linked"] is True and linked["mesh_users"] == 2
+        assert bpy.data.objects["SmokeTwin"].data == bpy.data.objects["SmokeBox"].data
+        copy = _ok("duplicate_object", name="SmokeBox", new_name="SmokeCopy", location=[0, 4, 0])
+        assert copy["location"] == [0, 4, 0]
+        assert bpy.data.objects["SmokeCopy"].data != bpy.data.objects["SmokeBox"].data
+        _refused("duplicate_object", "already exists", name="SmokeBox", new_name="SmokeCopy")
+        assert set(bpy.data.objects["SmokeCopy"].users_collection) == set(
+            bpy.data.objects["SmokeBox"].users_collection
+        )
+
+        _ok("set_transform", name="SmokeBox", location=[1, 2, 3], rotation=[0.3, 0, 0.5])
+        _ok("create_object", primitive="CUBE", name="SmokeParent", location=[5, 0, 0], scale=[2, 2, 2])
+        _ok("set_transform", name="SmokeParent", rotation=[0, 0, 1.2])
+        bpy.context.view_layer.update()
+        world = bpy.data.objects["SmokeBox"].matrix_world.copy()
+        parented = _ok("set_parent", name="SmokeBox", parent="SmokeParent")
+        assert parented["parent"] == "SmokeParent"
+        assert _close(parented["world_location"], world.translation)
+        assert not _close(parented["location"], world.translation)
+        bpy.context.view_layer.update()
+        assert _close(
+            [v for row in bpy.data.objects["SmokeBox"].matrix_world for v in row],
+            [v for row in world for v in row],
+        )
+        _refused("set_parent", "one of its children", name="SmokeParent", parent="SmokeBox")
+        _refused("set_parent", "one of its children", name="SmokeBox", parent="SmokeBox")
+        cleared = _ok("set_parent", name="SmokeBox")
+        assert cleared["parent"] is None
+        bpy.context.view_layer.update()
+        assert _close(bpy.data.objects["SmokeBox"].matrix_world.translation, world.translation)
+
+        made = _ok("create_collection", name="SmokeProps")
+        assert made == {"collection": "SmokeProps", "parent": bpy.context.scene.collection.name}
+        _ok("create_collection", name="SmokeSub", parent="SmokeProps")
+        _refused("create_collection", "already exists", name="SmokeProps")
+        _refused("create_collection", "not found", name="SmokeX", parent="Nowhere")
+        moved = _ok("move_to_collection", names=["SmokeBox", "SmokeTwin"], collection="SmokeSub")
+        assert moved["objects"] == ["SmokeBox", "SmokeTwin"]
+        for name in ("SmokeBox", "SmokeTwin"):
+            assert [c.name for c in bpy.data.objects[name].users_collection] == ["SmokeSub"]
+        _ok("move_to_collection", names=["SmokeTwin"], collection=bpy.context.scene.collection.name)
+        assert bpy.data.objects["SmokeTwin"].users_collection[0] == bpy.context.scene.collection
+        _refused("move_to_collection", "names must be", names=[], collection="SmokeSub")
+        _refused("move_to_collection", "not found", names=["SmokeBox"], collection="Nowhere")
+
+        smooth = _ok("set_shading", name="SmokeCopy", smooth=True)
+        assert smooth["smooth"] is True
+        assert all(face.use_smooth for face in bpy.data.objects["SmokeCopy"].data.polygons)
+        _ok("set_shading", name="SmokeCopy", smooth=False)
+        assert not any(face.use_smooth for face in bpy.data.objects["SmokeCopy"].data.polygons)
+        _refused("set_shading", "not a mesh", name="Light", smooth=True)
+        _refused("set_shading", "true or false", name="SmokeCopy", smooth="yes")
+
+        _ok("set_transform", name="SmokeCopy", scale=[2, 3, 4], rotation=[0, 0, 0.4])
+        before = _ok("get_object_info", name="SmokeCopy")
+        applied = _ok("apply_transform", name="SmokeCopy")
+        assert applied["scale"] == [1, 1, 1]
+        assert _close(applied["dimensions"], before["dimensions"])
+        assert _close(applied["rotation"], before["rotation"])
+        applied = _ok("apply_transform", name="SmokeCopy", rotation=True, scale=False)
+        assert applied["rotation"] == [0, 0, 0]
+        _refused("apply_transform", "shares its data", name="SmokeBox")
+        _refused("apply_transform", "at least one", name="SmokeCopy", scale=False)
+
+
+def test_modifiers() -> None:
+    with Leftovers():
+        _ok("create_object", primitive="CUBE", name="SmokeMod")
+        bevel = _ok(
+            "add_modifier",
+            name="SmokeMod",
+            modifier_type="bevel",
+            settings={"width": 0.1, "segments": 3, "limit_method": "none"},
+        )["modifier"]
+        assert bevel["name"] == "Bevel" and bevel["type"] == "BEVEL"
+        assert bevel["segments"] == 3 and abs(bevel["width"] - 0.1) < 1e-6
+        assert bevel["limit_method"] == "NONE"
+        listed = _ok("get_object_info", name="SmokeMod")["modifiers"]
+        assert [item["name"] for item in listed] == ["Bevel"]
+
+        changed = _ok("set_modifier", name="SmokeMod", modifier_name="Bevel", settings={"segments": 2})
+        assert changed["modifier"]["segments"] == 2
+        message = _refused("set_modifier", "no setting", name="SmokeMod", modifier_name="Bevel", settings={"nope": 1})
+        assert "segments" in message
+        _refused("set_modifier", "limit_method", name="SmokeMod", modifier_name="Bevel", settings={"limit_method": "WRONG"})
+        _refused("set_modifier", "from 1 to 100", name="SmokeMod", modifier_name="Bevel", settings={"segments": 0})
+        _refused("set_modifier", "at least one", name="SmokeMod", modifier_name="Bevel", settings={})
+        _refused("set_modifier", "It has: Bevel", name="SmokeMod", modifier_name="Gone", settings={"segments": 2})
+
+        _refused("add_modifier", "modifier_type must be", name="SmokeMod", modifier_type="DECIMATE")
+        _refused("add_modifier", "cannot have modifiers", name="Light", modifier_type="BEVEL")
+        _refused("add_modifier", "from 0 to 6", name="SmokeMod", modifier_type="SUBSURF", settings={"levels": 7})
+        assert [m.name for m in bpy.data.objects["SmokeMod"].modifiers] == ["Bevel"]
+
+        applied = _ok("apply_modifier", name="SmokeMod", modifier_name="Bevel")
+        assert applied["applied"] == "Bevel"
+        assert applied["vertices"] > 8
+        assert "modifiers" not in applied
+        vertices = applied["vertices"]
+
+        _ok("add_modifier", name="SmokeMod", modifier_type="SUBSURF", modifier_name="Smooth", settings={"levels": 1})
+        removed = _ok("remove_modifier", name="SmokeMod", modifier_name="Smooth")
+        assert removed == {"name": "SmokeMod", "removed": "Smooth"}
+        assert _ok("get_object_info", name="SmokeMod")["vertices"] == vertices
+
+        _ok("create_object", primitive="SPHERE", name="SmokeCutter", location=[1, 0, 0])
+        cut = _ok(
+            "add_modifier",
+            name="SmokeMod",
+            modifier_type="BOOLEAN",
+            settings={"object": "SmokeCutter", "operation": "difference", "solver": "EXACT"},
+        )["modifier"]
+        assert cut["object"] == "SmokeCutter" and cut["operation"] == "DIFFERENCE"
+        mirror = _ok(
+            "add_modifier",
+            name="SmokeMod",
+            modifier_type="MIRROR",
+            settings={"use_axis": [True, True, False], "mirror_object": "SmokeCutter"},
+        )["modifier"]
+        assert mirror["use_axis"] == [True, True, False] and mirror["mirror_object"] == "SmokeCutter"
+        array = _ok(
+            "add_modifier",
+            name="SmokeMod",
+            modifier_type="ARRAY",
+            settings={"count": 3, "relative_offset_displace": [1.5, 0, 0]},
+        )["modifier"]
+        assert array["count"] == 3 and array["relative_offset_displace"] == [1.5, 0, 0]
+        _refused("add_modifier", "3 true/false", name="SmokeMod", modifier_type="MIRROR", settings={"use_axis": [1, 0, 0]})
+        _ok("add_modifier", name="SmokeMod", modifier_type="SOLIDIFY", settings={"thickness": 0.05})
+        _ok("add_modifier", name="SmokeMod", modifier_type="WELD", settings={"mode": "CONNECTED"})
+        names = [item["name"] for item in _ok("get_object_info", name="SmokeMod")["modifiers"]]
+        assert names == ["Boolean", "Mirror", "Array", "Solidify", "Weld"]
+
+        _ok("duplicate_object", name="SmokeMod", new_name="SmokeModTwin", linked=True)
+        _refused("apply_modifier", "shares its mesh", name="SmokeMod", modifier_name="Weld")
+
+
+def _write_model(path: Path) -> None:
+    """A model whose box runs from (-1, -1, 2) to (1, 1, 6), with an empty child."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    corners = [(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (2, 6)]
+    mesh = bpy.data.meshes.new("SmokeSizedMesh")
+    mesh.from_pydata(corners, [], [])
+    body = bpy.data.objects.new("SmokeSizedBody", mesh)
+    marker = bpy.data.objects.new("SmokeSizedMarker", None)
+    marker.parent = body
+    marker.location = (0, 0, 10)
+    source = bpy.data.collections.new("smoke_sized")
+    source.objects.link(body)
+    source.objects.link(marker)
+    bpy.data.libraries.write(str(path), {source}, path_remap="RELATIVE")
+    bpy.data.objects.remove(marker)
+    bpy.data.objects.remove(body)
+    bpy.data.collections.remove(source)
+    bpy.data.meshes.remove(mesh)
+
+
+def _imported_bounds(result: dict):
+    objects = [bpy.data.objects[name] for name in result["objects"]]
+    low, high = bridge._world_bounds(objects)
+    return low, high
+
+
+def test_import_sizing() -> None:
+    path = bridge.CACHE_ROOT / "polyhaven" / "models" / "smoke_sized" / "1k" / "smoke_sized_1k.blend"
+    _write_model(path)
+    with Leftovers():
+        sized = _ok("import_blend_objects", path=str(path), name="smoke_sized", target_size=1.0, location=[3, 1, 0])
+        low, high = _imported_bounds(sized)
+        assert _close(high - low, (0.5, 0.5, 1.0)), (low, high)
+        assert _close(((low.x + high.x) / 2, (low.y + high.y) / 2, low.z), (3, 1, 0)), (low, high)
+        marker = next(name for name in sized["objects"] if name.startswith("SmokeSizedMarker"))
+        assert tuple(bpy.data.objects[marker].location) == (0, 0, 10)
+
+    with Leftovers():
+        floor = _ok("import_blend_objects", path=str(path), name="smoke_sized", target_size=2.0)
+        low, high = _imported_bounds(floor)
+        assert _close(high - low, (1, 1, 2)) and _close((low.x, low.y, low.z), (-0.5, -0.5, 0)), (low, high)
+
+    with Leftovers():
+        moved = _ok("import_blend_objects", path=str(path), name="smoke_sized", location=[0, 0, 1])
+        low, high = _imported_bounds(moved)
+        assert _close(high - low, (2, 2, 4)) and abs(low.z - 1) < 1e-4, (low, high)
+
+    with Leftovers():
+        objects_before = set(bpy.data.objects.keys())
+        _refused("import_blend_objects", "target_size", path=str(path), name="smoke_sized", target_size=0)
+        _refused("import_blend_objects", "location", path=str(path), name="smoke_sized", location=[1, 2])
+        assert set(bpy.data.objects.keys()) == objects_before
 
 
 def _save_image(path: Path, name: str, file_format: str, float_buffer: bool = False) -> None:
@@ -290,6 +537,19 @@ def test_asset_imports() -> None:
         }
         assert colorspaces["smoke_rock_rough_1k.png"] == "Non-Color"
         assert colorspaces["smoke_rock_diff_1k.png"] != "Non-Color"
+        assert "warning" not in made["result"]
+
+        bare = bpy.data.objects.new("SmokeNoUV", bpy.data.meshes.new("SmokeNoUV"))
+        bare.data.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+        scene.collection.objects.link(bare)
+        warned = bridge.dispatch(
+            {
+                "type": "create_texture_material",
+                "params": {"name": "smoke_rock", "maps": maps, "object_name": "SmokeNoUV"},
+            }
+        )
+        assert warned["status"] == "success", warned
+        assert "no UV map" in warned["result"]["warning"]
 
         # Refusals.
         outside = SCRATCH / "outside.hdr"
@@ -394,6 +654,10 @@ def test_commands() -> None:
             assert result["result"]["name"] == f"Smoke{primitive}"
             assert result["result"]["primitive"] == primitive
             assert result["result"]["vertices"] >= minimum_vertices
+            uvs = bpy.data.objects[f"Smoke{primitive}"].data.uv_layers.active
+            assert uvs is not None, primitive
+            spread = {tuple(round(value, 3) for value in loop.uv) for loop in uvs.data}
+            assert len(spread) >= 4, (primitive, spread)
 
         duplicate = bridge.dispatch(
             {"type": "create_object", "params": {"primitive": "cube", "name": "SmokeCUBE"}}
@@ -489,6 +753,10 @@ def main() -> None:
     check("screenshot_needs_a_window", test_screenshot_needs_a_window)
     check("other_scenes_are_hidden", test_other_scenes_are_hidden)
     check("asset_imports", test_asset_imports)
+    check("undo_is_skipped_in_background", test_undo_is_skipped_in_background)
+    check("organize", test_organize)
+    check("modifiers", test_modifiers)
+    check("import_sizing", test_import_sizing)
     check("commands", test_commands)
     if FAILURES:
         raise RuntimeError(f"smoke test failed: {', '.join(FAILURES)}")

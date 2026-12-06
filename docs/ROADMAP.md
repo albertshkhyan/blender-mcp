@@ -1,8 +1,8 @@
 # Roadmap
 
-This is the plan for blender-mcp after 0.2.0. It comes from a look at other Blender MCP servers, Blender's own extension and asset-library work, free asset sites, and common Blender best practices. Sources are listed at the end. Versions are ordered by value; any of them can change.
+This is the plan for blender-mcp after 0.3.0. It comes from a look at other Blender MCP servers, Blender's own extension and asset-library work, free asset sites, and common Blender best practices. Sources are listed at the end. Versions are ordered by value; any of them can change.
 
-## Where 0.2.0 stands
+## Where 0.3.0 stands
 
 What it already does well:
 
@@ -10,14 +10,15 @@ What it already does well:
 - `execute_python` is off until the user turns on **Allow Python** in Blender. The official Blender Lab server and MCP for Blender both run model-written Python with no such switch.
 - HTTP requests from web pages are dropped before their body is read.
 - Poly Haven assets are checked against their checksums, and Blender imports only from the download folder.
-- The model can see the viewport with `get_viewport_screenshot`.
+- Each MCP edit is one undo step.
+- The model can see its work: screenshots switch to Material Preview, Rendered, or the camera view, and wait for new shaders to compile.
+- Structured tools organize objects and add, change, and apply seven common modifiers, with limits that keep one request from hanging Blender.
+- Imported models take a size in meters and stand on the floor.
+- Every tool says through MCP annotations whether it only reads, destroys data, or reaches the internet, and a test checks every tool's schema.
 
 What is missing:
 
-- MCP edits are not separate undo steps, so Ctrl+Z does not map to them.
-- Screenshots use the viewport's current shading. In Solid mode, HDRIs and textures do not show.
-- No structured tools for modifiers, lights, cameras, rendering, or animation. Anything beyond primitives needs `execute_python`.
-- Imported models keep their file's size and position.
+- No structured tools for lights, cameras, rendering, or animation. Those need `execute_python`.
 - One asset source.
 - Not published on extensions.blender.org or PyPI, and CI does not run Blender.
 
@@ -35,14 +36,20 @@ New tools follow these rules.
 8. **No surprise costs or leaked keys.** A tool that spends money says so and asks first. API keys come from the environment or the add-on's preferences, never from chat.
 9. **Test the tool list.** A test walks every tool's schema: names, descriptions, documented parameters, bounds.
 
-## 0.3: edit safely, see clearly
+## 0.3: edit safely, see clearly (done in 0.3.0)
 
 - An undo step after every edit.
-- Screenshot options: `shading` (Solid, Material Preview, Rendered) and `camera_view`. Material Preview uses the scene's world, so imported HDRIs show.
+- Screenshot options: `shading` (Solid, Material Preview, Rendered, Wireframe) and `camera_view`. Material Preview uses the scene's world, so imported HDRIs show.
 - Organize: rename, duplicate (with a linked option, so copies share one mesh), set parent, create a collection, move objects to a collection, smooth or flat shading, apply transforms. Applying scale is the most common beginner fix.
 - Modifiers: add, change, remove, and apply Bevel, Subdivision Surface, Mirror, Array, Solidify, Boolean, and Weld.
 - Model imports take `target_size` and `location` and land on the floor.
 - Annotations on every tool, and the schema test.
+
+Found while testing in Blender 5.2, and fixed in 0.3.0:
+
+- The first Material Preview screenshot after an import showed blank objects, because the new shaders had not compiled. Screenshots now redraw until Blender's shader compile job ends.
+- Primitives had no UV map, so a Poly Haven texture showed as one flat color. They have one now, and a texture import warns about a mesh without one.
+- For an object with a parent, `location` is relative to the parent. `get_object_info` now also gives `world_location`.
 
 ## 0.4: light, camera, render
 
@@ -108,7 +115,7 @@ Plug-ins for paid 3D generation services such as Meshy, Tripo, or Hyper3D. Off u
 
 | Source | Public API | Key needed | License of free assets | Credit needed |
 | --- | --- | --- | --- | --- |
-| Poly Haven (in 0.2.0) | Yes | No | CC0 | No, but apps using the API must say where content comes from |
+| Poly Haven (since 0.2.0) | Yes | No | CC0 | No, but apps using the API must say where content comes from |
 | ambientCG | Yes | No | CC0 | No |
 | Blender remote asset libraries | Through Blender | Some libraries | Per library (extensions.blender.org takes CC0 libraries) | Per library |
 | BlendKit | No public download API | Account | Royalty Free or CC0 | No |

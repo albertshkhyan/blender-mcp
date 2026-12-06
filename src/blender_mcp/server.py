@@ -14,6 +14,7 @@ import sys
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Image, MCPServer
+from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from blender_mcp import __version__
@@ -28,6 +29,32 @@ Primitive = Literal["CUBE", "SPHERE", "CYLINDER", "CONE", "PLANE"]
 Vector3 = Annotated[list[float], Field(min_length=3, max_length=3)]
 Channel = Annotated[float, Field(ge=0, le=1)]
 Color = Annotated[list[Channel], Field(min_length=3, max_length=4)]
+Shading = Literal["SOLID", "MATERIAL", "RENDERED", "WIREFRAME"]
+ModifierType = Literal["BEVEL", "SUBSURF", "MIRROR", "ARRAY", "SOLIDIFY", "BOOLEAN", "WELD"]
+TargetSize = Annotated[float, Field(gt=0, le=1000)]
+NameList = Annotated[list[str], Field(min_length=1, max_length=200)]
+
+
+def _hints(
+    title: str,
+    *,
+    read_only: bool = False,
+    destructive: bool = False,
+    idempotent: bool = False,
+    open_world: bool = False,
+) -> ToolAnnotations:
+    """Tell the client what a tool does to the scene, so it can ask the user first."""
+
+    return ToolAnnotations(
+        title=title,
+        read_only_hint=read_only,
+        destructive_hint=destructive,
+        idempotent_hint=read_only or idempotent,
+        open_world_hint=open_world,
+    )
+
+
+READ_ONLY = {"read_only": True}
 
 mcp = MCPServer(
     "blender",
@@ -38,7 +65,11 @@ mcp = MCPServer(
         "execute_python only when those tools cannot make the edit. "
         "execute_python is refused until the user ticks Allow Python in "
         "Blender's MCP panel; if it is refused, ask the user. Call "
-        "get_viewport_screenshot to see the result of an edit."
+        "get_viewport_screenshot to see the result of an edit; pass "
+        "shading=MATERIAL to see textures and HDRI lighting. Each edit is one "
+        "undo step in Blender, so the user can press Ctrl+Z to take it back. "
+        "If a command times out it may still have finished: check the scene "
+        "before trying again."
     ),
     version=__version__,
 )
@@ -92,7 +123,7 @@ def _call(command_type: str, **params: Any) -> Any:
     return _blender().send(command_type, clean)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_hints("Blender status", **READ_ONLY))
 def get_blender_status() -> dict[str, Any]:
     """Check that Blender is reachable.
 
@@ -103,7 +134,7 @@ def get_blender_status() -> dict[str, Any]:
     return _call("ping")
 
 
-@mcp.tool()
+@mcp.tool(annotations=_hints("List scene", **READ_ONLY))
 def get_scene_info() -> dict[str, Any]:
     """List the open Blender scene.
 
@@ -115,9 +146,12 @@ def get_scene_info() -> dict[str, Any]:
     return _call("get_scene_info")
 
 
-@mcp.tool()
+@mcp.tool(annotations=_hints("Object details", **READ_ONLY))
 def get_object_info(name: str) -> dict[str, Any]:
-    """Return the transform, dimensions, materials, and mesh size of one object.
+    """Return the transform, dimensions, materials, modifiers, and mesh size of one object.
+
+    An object with a parent also gets world_location, because its location
+    is relative to the parent.
 
     Args:
         name: Object name in the current scene.
@@ -126,7 +160,7 @@ def get_object_info(name: str) -> dict[str, Any]:
     return _call("get_object_info", name=name)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_hints("Add primitive"))
 def create_object(
     primitive: Primitive,
     name: str | None = None,
@@ -158,7 +192,7 @@ def create_object(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_hints("Move, rotate, or scale", idempotent=True))
 def set_transform(
     name: str,
     location: Vector3 | None = None,
@@ -168,6 +202,8 @@ def set_transform(
     """Replace location, rotation, or scale on an existing object.
 
     Only the values you pass are changed. Rotation is Euler XYZ in radians.
+    For an object with a parent, the values are relative to the parent, as
+    in Blender's own panel; get_object_info also gives its world_location.
 
     Args:
         name: Object name in the current scene.
@@ -185,7 +221,7 @@ def set_transform(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_hints("Delete object", destructive=True))
 def delete_object(name: str) -> dict[str, Any]:
     """Delete one object from the scene.
 
@@ -199,7 +235,7 @@ def delete_object(name: str) -> dict[str, Any]:
     return _call("delete_object", name=name)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_hints("Set color"))
 def set_material(name: str, color: Color) -> dict[str, Any]:
     """Give an object a Principled BSDF material of this color.
 
@@ -214,7 +250,7 @@ def set_material(name: str, color: Color) -> dict[str, Any]:
     return _call("set_material", name=name, color=color)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_hints("Run Python in Blender", destructive=True, open_world=True))
 def execute_python(code: str) -> dict[str, Any]:
     """Run Python inside the open Blender process.
 
@@ -235,20 +271,32 @@ def execute_python(code: str) -> dict[str, Any]:
     return _call("execute_python", code=code)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_hints("Viewport screenshot", **READ_ONLY))
 def get_viewport_screenshot(
     max_size: Annotated[int, Field(ge=64, le=2048)] = 1024,
+    shading: Shading | None = None,
+    camera_view: bool = False,
 ) -> Image:
     """Capture the 3D Viewport as a JPEG image.
 
-    Use it to check the result of an edit. Needs Blender's window, so it
-    fails when Blender runs in background mode.
+    Use it to check the result of an edit. shading and camera_view apply to
+    this screenshot only; the viewport switches back afterwards. Needs
+    Blender's window, so it fails when Blender runs in background mode.
 
     Args:
         max_size: Longest side of the image in pixels.
+        shading: SOLID shows shapes. MATERIAL shows textures and the scene's
+            HDRI lighting. RENDERED shows the render engine's lighting and is
+            slower. WIREFRAME shows edges. Omit to keep the viewport's mode.
+        camera_view: Look through the scene's active camera.
     """
 
-    result = _call("get_viewport_screenshot", max_size=max_size)
+    result = _call(
+        "get_viewport_screenshot",
+        max_size=max_size,
+        shading=shading,
+        camera_view=camera_view,
+    )
     try:
         data = base64.b64decode(result["data"], validate=True)
     except (KeyError, TypeError, binascii.Error) as exc:
@@ -256,7 +304,7 @@ def get_viewport_screenshot(
     return Image(data=data, format="jpeg")
 
 
-@mcp.tool()
+@mcp.tool(annotations=_hints("Search Poly Haven", read_only=True, open_world=True))
 def search_polyhaven(
     asset_type: AssetType,
     query: str | None = None,
@@ -279,12 +327,14 @@ def search_polyhaven(
     return {"source": SOURCE, "results": results}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_hints("Import from Poly Haven", open_world=True))
 def import_polyhaven(
     asset_id: str,
     asset_type: AssetType,
     resolution: Resolution = "1k",
     object_name: str | None = None,
+    target_size: TargetSize | None = None,
+    location: Vector3 | None = None,
 ) -> dict[str, Any]:
     """Download a Poly Haven asset and add it to the scene.
 
@@ -298,13 +348,27 @@ def import_polyhaven(
         asset_type: hdris, textures, or models.
         resolution: Texture size. 1k is quickest; larger is sharper.
         object_name: For textures, the object to give the material to.
+        target_size: For models, scale the model so its largest side is this
+            many meters, and stand it on the floor.
+        location: For models, where the bottom center of the model goes,
+            in meters.
     """
 
+    if asset_type != "models" and (target_size is not None or location is not None):
+        raise ValueError("target_size and location are only for models")
+    if asset_type != "textures" and object_name is not None:
+        raise ValueError("object_name is only for textures")
     files = _polyhaven.download(asset_id, asset_type, resolution)
     if asset_type == "hdris":
         result = _call("set_world_hdri", path=files["path"], name=asset_id)
     elif asset_type == "models":
-        result = _call("import_blend_objects", path=files["path"], name=asset_id)
+        result = _call(
+            "import_blend_objects",
+            path=files["path"],
+            name=asset_id,
+            target_size=target_size,
+            location=location,
+        )
     else:
         result = _call(
             "create_texture_material",
@@ -313,6 +377,219 @@ def import_polyhaven(
             object_name=object_name,
         )
     return {"source": SOURCE, "asset": asset_id, "resolution": resolution, **result}
+
+
+@mcp.tool(annotations=_hints("Rename object", idempotent=True))
+def rename_object(name: str, new_name: str) -> dict[str, Any]:
+    """Give an object a new name.
+
+    Args:
+        name: Current object name in the current scene.
+        new_name: New name. It must not belong to another object.
+    """
+
+    return _call("rename_object", name=name, new_name=new_name)
+
+
+@mcp.tool(annotations=_hints("Duplicate object"))
+def duplicate_object(
+    name: str,
+    new_name: str | None = None,
+    linked: bool = False,
+    location: Vector3 | None = None,
+) -> dict[str, Any]:
+    """Copy an object into the same collections.
+
+    The copy keeps the original's transform, parent, materials, and modifiers.
+
+    Args:
+        name: Object to copy.
+        new_name: Name for the copy. When omitted, Blender adds a number.
+        linked: Share the original's mesh instead of copying it. Editing the
+            mesh then changes every linked copy, and the file stays small.
+            Good for many identical objects such as chairs.
+        location: Where to put the copy, in meters, relative to the parent
+            if the original has one. Default: on top of the original.
+    """
+
+    return _call(
+        "duplicate_object",
+        name=name,
+        new_name=new_name,
+        linked=linked,
+        location=location,
+    )
+
+
+@mcp.tool(annotations=_hints("Set parent", idempotent=True))
+def set_parent(name: str, parent: str | None = None) -> dict[str, Any]:
+    """Parent an object to another object, or clear its parent.
+
+    The object stays where it is in the world. Afterwards it moves, turns,
+    and scales with its parent.
+
+    Args:
+        name: The object to parent.
+        parent: The new parent. Omit to clear the parent.
+    """
+
+    return _call("set_parent", name=name, parent=parent)
+
+
+@mcp.tool(annotations=_hints("Create collection"))
+def create_collection(name: str, parent: str | None = None) -> dict[str, Any]:
+    """Add an empty collection to the current scene.
+
+    Args:
+        name: Name of the new collection. It must not be in use.
+        parent: Collection to put it in. Default: the scene's top level.
+    """
+
+    return _call("create_collection", name=name, parent=parent)
+
+
+@mcp.tool(annotations=_hints("Move to collection", idempotent=True))
+def move_to_collection(names: NameList, collection: str) -> dict[str, Any]:
+    """Move objects into one collection, out of the scene's other collections.
+
+    Args:
+        names: Object names, up to 200.
+        collection: Target collection in the current scene.
+    """
+
+    return _call("move_to_collection", names=names, collection=collection)
+
+
+@mcp.tool(annotations=_hints("Smooth or flat shading", idempotent=True))
+def set_shading(name: str, smooth: bool) -> dict[str, Any]:
+    """Shade a mesh smooth or flat.
+
+    Smooth hides the facets on curved surfaces. Objects that share the mesh
+    change too.
+
+    Args:
+        name: Mesh object name.
+        smooth: True for smooth, false for flat.
+    """
+
+    return _call("set_shading", name=name, smooth=smooth)
+
+
+@mcp.tool(annotations=_hints("Apply transform", destructive=True))
+def apply_transform(
+    name: str,
+    location: bool = False,
+    rotation: bool = False,
+    scale: bool = True,
+) -> dict[str, Any]:
+    """Bake an object's location, rotation, or scale into its mesh.
+
+    The object looks the same afterwards, and the applied values reset to
+    zero or one. Apply scale before adding bevels, modifiers, or physics, so
+    they behave the same on every axis. Refused when the mesh is shared with
+    other objects.
+
+    Args:
+        name: Object name.
+        location: Apply location.
+        rotation: Apply rotation.
+        scale: Apply scale.
+    """
+
+    return _call(
+        "apply_transform",
+        name=name,
+        location=location,
+        rotation=rotation,
+        scale=scale,
+    )
+
+
+@mcp.tool(annotations=_hints("Add modifier"))
+def add_modifier(
+    name: str,
+    modifier_type: ModifierType,
+    modifier_name: str | None = None,
+    settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Add a modifier to the end of an object's modifier stack.
+
+    Modifiers change the shape without editing the mesh, and can be changed
+    or removed later. Settings by type (others need execute_python):
+
+    - BEVEL: width (meters), segments (1-100), limit_method (NONE, ANGLE,
+      WEIGHT, VGROUP), angle_limit (radians), affect (EDGES, VERTICES),
+      harden_normals, profile (0-1).
+    - SUBSURF: levels (0-6, viewport), render_levels (0-6),
+      subdivision_type (CATMULL_CLARK, SIMPLE).
+    - MIRROR: use_axis ([x, y, z] true/false), use_bisect_axis,
+      mirror_object (object name), use_clip, use_mirror_merge, merge_threshold.
+    - ARRAY: count (1-1000), fit_type (FIXED_COUNT, FIT_LENGTH, FIT_CURVE),
+      use_relative_offset, relative_offset_displace ([x, y, z] in object
+      sizes), use_constant_offset, constant_offset_displace ([x, y, z] meters),
+      use_object_offset, offset_object (object name).
+    - SOLIDIFY: thickness (meters), offset (-1 to 1), use_even_offset.
+    - BOOLEAN: operation (DIFFERENCE, UNION, INTERSECT), object (name of the
+      cutting mesh), solver (EXACT, FLOAT, MANIFOLD).
+    - WELD: merge_threshold (meters), mode (ALL, CONNECTED).
+
+    Args:
+        name: Object name.
+        modifier_type: BEVEL, SUBSURF, MIRROR, ARRAY, SOLIDIFY, BOOLEAN, or WELD.
+        modifier_name: Name for the modifier. Default: the type, such as Bevel.
+        settings: Values to set, from the list above, such as {"width": 0.02}.
+    """
+
+    return _call(
+        "add_modifier",
+        name=name,
+        modifier_type=modifier_type,
+        modifier_name=modifier_name,
+        settings=settings,
+    )
+
+
+@mcp.tool(annotations=_hints("Change modifier", idempotent=True))
+def set_modifier(name: str, modifier_name: str, settings: dict[str, Any]) -> dict[str, Any]:
+    """Change settings on a modifier the object already has.
+
+    get_object_info lists an object's modifiers and their settings. The
+    settings each type accepts are listed in add_modifier.
+
+    Args:
+        name: Object name.
+        modifier_name: Modifier name, such as Bevel.
+        settings: Values to change, such as {"segments": 3}.
+    """
+
+    return _call("set_modifier", name=name, modifier_name=modifier_name, settings=settings)
+
+
+@mcp.tool(annotations=_hints("Remove modifier", destructive=True))
+def remove_modifier(name: str, modifier_name: str) -> dict[str, Any]:
+    """Remove a modifier and its effect. The mesh itself is unchanged.
+
+    Args:
+        name: Object name.
+        modifier_name: Modifier name, such as Bevel.
+    """
+
+    return _call("remove_modifier", name=name, modifier_name=modifier_name)
+
+
+@mcp.tool(annotations=_hints("Apply modifier", destructive=True))
+def apply_modifier(name: str, modifier_name: str) -> dict[str, Any]:
+    """Make a modifier's effect permanent in the mesh, and remove the modifier.
+
+    The settings can no longer be changed afterwards. Refused when the mesh is
+    shared with other objects.
+
+    Args:
+        name: Object name.
+        modifier_name: Modifier name, such as Bevel.
+    """
+
+    return _call("apply_modifier", name=name, modifier_name=modifier_name)
 
 
 def _configure_logging() -> None:
