@@ -84,6 +84,8 @@ If port `9876` is already taken (MCP for Blender and blenderwright use it too), 
 
 `BLENDER_HOST` and `BLENDER_PORT` do the same job as `--host` and `--port`.
 
+For everyday use, prompt ideas, and troubleshooting, see the [user guide](docs/GUIDE.md). What comes next is in the [roadmap](docs/ROADMAP.md).
+
 ## Tools
 
 | Tool | What it does |
